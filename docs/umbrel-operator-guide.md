@@ -85,7 +85,9 @@ LEASE_LNCLI=docker exec lightning_lnd_1 lncli
 curl -s -H "x-adapter-secret: $(grep -m1 -oP '^ADAPTER_SECRET=\K\S+' ~/lij-adapter/.env)" http://127.0.0.1:7000/lsps2/get_info | grep -oE '"(channel_type|words_recoverable)":[^,}]*'
 ```
 2. Tell the publisher your node's name. A first receive from a LiJ wallet is tested together.
-3. In the Lightning app's Advanced settings, raise "max pending channels per peer" above 1.
+3. In the Lightning app's Advanced settings, set "max pending channels per peer" to 10. A wallet that moves its
+   balance to you opens a channel to your node. LND takes one such channel at a time from each wallet unless this
+   number says more.
 
 ## Updates
 

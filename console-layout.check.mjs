@@ -66,6 +66,7 @@ const URL0 = 'http://127.0.0.1:' + process.env.CONSOLE_PORT + '/console';
 const browser = await chromium.launch();
 const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
 const p = await ctx.newPage(); const errs = []; p.on('pageerror', (e) => errs.push(String(e.message || e).slice(0, 200)));
+const cspMsgs = []; p.on('console', (m) => { const s = String(m.text() || ''); if (/Content Security Policy/.test(s)) cspMsgs.push(s.slice(0, 160)); });   // 0.146.2: a refused inline style is said here
 await p.goto(URL0);
 await p.fill('#code', consoleJs.totpCode(consoleJs.base32Decode(enroll.secret), Math.floor(Date.now() / 1000 / 30)));
 await p.keyboard.press('Enter');
@@ -92,6 +93,28 @@ for (const [label, vp] of [['desk 1280×900', { width: 1280, height: 900 }], ['p
   const m = await show('many');
   const mine = m.cards.find((c) => c.id === 'sentwatch'), guard = m.cards.find((c) => c.id === 'guard');
   const widths = [...new Set(m.cards.map((c) => c.w))];
+  // ── 0.146.2: text sizes, the grey class, the colours of Wallets served (after one repaint from the 5-second event) ──
+  await p.waitForFunction(() => !!document.querySelector('#wal table tr.sub'), null, { timeout: 15000 }); await p.waitForTimeout(5600);
+  const st = await p.evaluate(() => {
+    const cs = (el) => getComputedStyle(el), px = (el) => parseFloat(cs(el).fontSize);
+    const cards = [...document.querySelectorAll('section.card')].filter((s) => !s.hidden);
+    let maxPx = 0, maxWhat = '';
+    for (const card of cards) { const w = document.createTreeWalker(card, NodeFilter.SHOW_TEXT); let nd;
+      while ((nd = w.nextNode())) { if (!nd.textContent.trim()) continue; const v = px(nd.parentElement); if (v > maxPx) { maxPx = v; maxWhat = card.querySelector('h2').textContent + ': ' + nd.textContent.trim().slice(0, 30); } } }
+    const cellPx = new Set(), monoPx = new Set();
+    for (const c of document.querySelectorAll('section.card table th, section.card table td')) if (!c.classList.contains('mono')) cellPx.add(px(c));
+    for (const c of document.querySelectorAll('section.card table .mono')) if (!c.classList.contains('f11')) monoPx.add(px(c));
+    const t = document.querySelector('#wal table'), rows = [...t.rows], sub = rows.find((r) => r.classList.contains('sub')), named = rows.find((r) => r.cells.length > 1 && r.cells[1].textContent.trim() === 'layoutname');
+    return { adjust: cs(document.documentElement).webkitTextSizeAdjust || cs(document.documentElement).textSizeAdjust, greyPanes: document.querySelectorAll('.card > div.dim').length, styleAttrs: document.querySelectorAll('[style]').length,
+      h2: [...new Set([...document.querySelectorAll('.card h2')].map(px))], cellPx: [...cellPx], monoPx: [...monoPx], maxPx, maxWhat, gap: cs(document.querySelector('#wal > div.dim')).marginBottom,
+      col: { id: cs(named.cells[0].querySelector('.mono')).color, name: cs(named.cells[1]).color, head: cs(rows[0].cells[0]).color, line: cs(document.querySelector('#wal > div.dim')).color, recWords: cs(sub.querySelector('.dim')).color } };
+  });
+  const BRIGHT = 'rgb(230, 237, 243)', GREY = 'rgb(139, 148, 158)';
+  check(st.adjust === '100%', `${label} · s the page tells the browser not to enlarge text (text-size-adjust ${st.adjust})`);
+  check(st.greyPanes === 0, `${label} · s no pane carries the grey class (${st.greyPanes})`);
+  check(st.h2.length === 1 && st.h2[0] === 13 && st.cellPx.length === 1 && st.cellPx[0] === 13 && st.monoPx.length === 1 && st.monoPx[0] === 12 && st.maxPx <= 18, `${label} · s one size each: pane names ${st.h2} px, table text ${st.cellPx} px, ids ${st.monoPx} px; the largest text in any pane is ${st.maxPx} px (${st.maxWhat})`);
+  check(st.gap === '6px', `${label} · s the gap under a pane's count line is the 6 px the code meant (${st.gap})`);
+  check(st.col.id === BRIGHT && st.col.name === BRIGHT && st.col.head === GREY && st.col.line === GREY && st.col.recWords === GREY, `${label} · s Wallets served: a wallet id and a name are bright, the count line, the headings and "recovery record" grey — ${JSON.stringify(st.col)}`);
   check(m.cards.length >= 19 && Math.max(...widths) - Math.min(...widths) <= 1 && Math.max(...widths) <= m.vw && m.docScrollW <= m.vw, `${label} · t every card is one tile — ${m.cards.length} cards, all ${widths[0]} px wide in a ${m.vw} px window; the page does not scroll sideways` + (m.docScrollW <= m.vw && Math.max(...widths) - Math.min(...widths) <= 1 ? '' : ` — widths ${JSON.stringify(widths)}, page ${m.docScrollW}`));
   const tall = m.cards.filter((c) => c.h > m.cap + 1).map((c) => c.id + ' ' + c.h);
   check(tall.length === 0, `${label} · h no card is taller than the condensed height (${m.cap} px = 56 % of the window)` + (tall.length ? ' — ' + tall.join(', ') : ''));
@@ -118,6 +141,7 @@ for (const [label, vp] of [['desk 1280×900', { width: 1280, height: 900 }], ['p
   check(without && withRow[0] === without[0] && withRow[1] === without[1] && bg[0] === without[0], `${label} · g Guardrails' label column is as wide WITH the new row as without it (${withRow[0]} px; the value column ${withRow[1]} px)` + (without && withRow[0] === without[0] ? '' : ` — with ${JSON.stringify(withRow)}, without ${JSON.stringify(without)}`));
 }
 check(errs.length === 0, 'no page error' + (errs.length ? ' — ' + errs.join(' | ') : ''));
+check(cspMsgs.length === 0, 'the browser refused nothing under the Console\'s CSP (no inline style)' + (cspMsgs.length ? ' — ' + cspMsgs.length + ': ' + cspMsgs[0] : ''));
 if (process.env.SHOT) { await p.setViewportSize({ width: 1280, height: 900 }); await show('many'); await p.screenshot({ path: process.env.SHOT }); }
 await browser.close(); servers.forEach((s) => s.close());
 console.log(fails ? `\n${fails} FAILED` : '\nconsole layout: all checks passed');

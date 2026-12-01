@@ -74,11 +74,14 @@ In `lnd.conf`:
 ```
 [Application Options]
 listen=0.0.0.0:9735
+maxpendingchannels=10
 [tor]
 tor.active=true
 tor.v3=true
 tor.streamisolation=true
 ```
+
+(`maxpendingchannels=10`: a wallet that moves its balance to you opens a channel to your node, and LND takes one such channel at a time from each wallet unless this number says more.)
 
 with `tor` installed and its control port enabled (`ControlPort 9051`, `CookieAuthentication 1` in `torrc`). Restart LND; `lncli getinfo` shows a `…onion:9735` URI. That is `NODE_HOST`. Peers and other LSPs can open channels to it; wallets never need it (they reach you through the WSS proxy).
 

@@ -1201,3 +1201,23 @@ fact down. A correct wallet never does it (its engine refuses to make a check co
 statement and the state file's holder by design. (5) The per-address limit of check tunnels counts the address this
 box sees. Behind a relay or Cloudflare that is the address the relay hands on (`getClientIp`), as for every other
 limit here.
+
+**0.146.2.** The Console: two text sizes in one table, and every value grey. (1) WHAT WAS SEEN (the operator's phone,
+2026-11-30): in "Wallets served" the "wallet" heading and the wallet ids at the stylesheet's size, the "pay-code name"
+heading, the names and the recovery rows about half again as large; and every text in the card in the grey of the
+parts marked dim. (2) THE SIZES: the stylesheet asks for one size (table 13 px, ids 12 px). A phone browser enlarges
+text by itself in a block wider than the screen while `text-size-adjust` is `auto`; the stylesheet had no such line,
+and the enlarged cells are the ones wider than the phone. The stylesheet now says `text-size-adjust:100%`. NOT SEEN
+IN A TEST: that browser cannot be run in this repo's checks (Chrome does not enlarge); the proof is the operator's
+phone after the release is installed. If two sizes still show, this cause was read wrongly. (3) THE INLINE STYLES:
+the Console's CSP is `style-src` by the hash of the one stylesheet, and under it a browser refuses every
+`style="…"` attribute. The page wrote 16 (14 spacings, 2 sizes); none had ever applied — 12 refusals on one load,
+and the count line's 6 px gap measured 0. One of them was 0.78.1's repair for the "sized different" recovery lines.
+All 16 are classes now; that wrapper is removed (the id inside has its own 12 px). The CSP is not loosened. Found
+once before for one card (console-sent-watch.test.js); now a test reads the whole file. (4) THE GREY: each of the 22
+panes was written `class="dim"` for its "…" placeholder and nothing took the class off, so everything written into
+the pane inherited grey. The grey is on the placeholder itself now and goes with it. (5) THE CHECKS:
+console-style.test.js (no style attribute, no grey pane, the text-size line, the CSP without unsafe-inline, every
+class in the stylesheet); console-layout.check.mjs at the desk and the phone width (no CSP refusal, pane names 13 px,
+table text 13 px, ids 12 px, nothing above 18 px, a wallet id and a name bright, labels grey). (6) NOT LOOKED AT WITH
+LIVE CONTENT: the panes that are empty in the stand-in snapshot (PL, Float, Tower, NWC, Unconfirmed on-chain).
