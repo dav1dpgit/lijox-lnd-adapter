@@ -2059,10 +2059,39 @@ function touchWalletActive(pubkeyHex) {
     walletContactTouch(pubkeyHex, 'http');   // 0.81.0: the durable stamp too
   }
 }
-function walletRecentlyActive(pubkeyHex) {
+function walletRecentlyActive(pubkeyHex, withinMs) {   // 0.147.0: `withinMs` — a window shorter than ACTIVE_WINDOW_MS (the look at once); never a longer one
   const t = walletLastActiveMs.get(String(pubkeyHex || '').toLowerCase()) || 0;
-  return (Date.now() - t) <= ACTIVE_WINDOW_MS;
+  const win = (Number.isFinite(withinMs) && withinMs >= 0) ? Math.min(withinMs, ACTIVE_WINDOW_MS) : ACTIVE_WINDOW_MS;
+  return (Date.now() - t) <= win;
 }
+// ── 0.147.0 (S74 Wed 2026-12-02 — the operator's test that day: a JIT payment of 72,200 sats lay parked 3.32 s at this
+// node while its wallet was awake; his words "Go ahead." on the design round and "Go" on the build — the wallet repo's
+// docs/design/speed-of-send/speed-of-send-r4.md): THE LOOK AT ONCE. Since 0.54.1 every JIT payment is parked and only
+// the reconnect poll opens its channel — every LSPS2_RECONNECT_POLL_SECS (5 s) — once the wallet is a live peer and was
+// heard within ACTIVE_WINDOW_MS (75 s). A wallet that is awake at the parking therefore waited for the poll's next
+// tick: 0 to 5 s for nothing. Now the parking for a wallet whose link is UP asks for the same replay at once, on the
+// next turn of the loop. Three limits:
+//   1. THE SAME OPENER — processPendingHtlcsForPubkey stays the only code that opens for a parked payment; the payment
+//      is parked FIRST (refund timer armed, wake push asked) and nothing opens without the proof of being awake.
+//   2. ONLY THE PAYMENT JUST PARKED — the replay is given its hash and skips every other parked payment of the wallet.
+//   3. A WINDOW SHORTER BY THE POLL'S OWN INTERVAL — heard within (ACTIVE_WINDOW_MS − the poll's interval), 70 s by
+//      default. A wallet that passes at the parking passes at any moment of the poll's next interval too: the look at
+//      once begins no opening the poll's next tick would not have begun; it begins the same opening sooner.
+// A payment the look at once does not open stays parked; the poll, the wake push and the refund timer deal with it as
+// before. A poll interval as long as the window (or longer) leaves no window: no look at once, the poll alone.
+function jitLookAtOnceWindowMs() {
+  const pollMs = Math.max(1, Number(CONFIG.lsps2.reconnect_poll_secs) || 5) * 1000;
+  return ACTIVE_WINDOW_MS - pollMs;
+}
+function jitLookAtOnce(pubkeyHex, paymentHashHex) {
+  if (!(jitLookAtOnceWindowMs() > 0)) return false;
+  setImmediate(() => {
+    processPendingHtlcsForPubkey(pubkeyHex, { only: paymentHashHex, at_once: true }).catch((e) =>
+      console.error(`[LSPS2] look at once: processPendingHtlcsForPubkey error: ${e.message}`));
+  });
+  return true;
+}
+// ── end of the look at once
 // 0.76.0 (S46, DP): ONE read for "is this wallet running right now" — LND's peer list read
 // NOW (not the 4-s cache) AND the wallet's own heartbeat within 25 s: 0.75.1's two signals,
 // lifted out of /v1/outcome so the hold verdict and the wake gate read the same truth.
@@ -3735,11 +3764,26 @@ const jitFunding = createJitFunding({
       const p = (pl.peers || []).find((x) => String(x.pub_key || '').toLowerCase() === String(client).toLowerCase());
       return new Set(p && p.features ? Object.keys(p.features) : []);
     },
+    // 0.147.1 (S74 Wed 2026-12-02 — the operator's second node: four fundings 3 to 724 blocks deep, their records still
+    // "published" and each sent again every ten minutes for up to five days; LND answered this read "permission denied",
+    // the key had no /lnrpc.Lightning/GetTransactions; his word "Sounds like 0.147.1 is a go"): an answer WITHOUT A LIST is
+    // not "no confirmations". It answered 0 for any body before — a refusal, an error — and the sweep read that as "not yet
+    // in a block", for good and without a word. An ERROR body throws now, with LND's reason (the words the probe below
+    // takes for a missing right are the same three). A list that does not hold the transaction is still 0; so is a body
+    // with no error and no list (not seen from LND, which writes an empty list out — kept so that only an error is ever
+    // called a refusal).
+    // ── the confirmations read (0.147.1)
     txConfirmations: async (txid) => {
       const r = await lndGet('/v1/transactions');
-      const t = (r.transactions || []).find((x) => String(x.tx_hash || '').toLowerCase() === String(txid).toLowerCase());
+      if (!r || !Array.isArray(r.transactions)) {
+        const m = lndBodyError(r);
+        if (m || !r || typeof r !== 'object' || r.code !== undefined) throw new Error(/permission denied|macaroon|unauthorized/i.test(m) ? 'the key lacks /lnrpc.Lightning/GetTransactions' : ('GetTransactions: ' + (m ? String(m).slice(0, 120) : 'no transaction list in LND\'s answer')));
+        return 0;
+      }
+      const t = r.transactions.find((x) => String(x.tx_hash || '').toLowerCase() === String(txid).toLowerCase());
       return t ? Number(t.num_confirmations) || 0 : 0;
     },
+    // ── end of the confirmations read
     // the boot probe: six calls that cannot move money — a permission body marks the RPC missing (push.js's way)
     probe: async () => {
       const isPerm = (r) => /permission denied|macaroon|unauthorized/i.test(lndBodyError(r));
@@ -4590,7 +4634,8 @@ async function handleInterceptedHtlc(req) {
         const _holdMs = scheduleHtlcWatchdog(paymentHashHex, _dAutoFail, _dCap);  /* v0.54.5: per-client */
         sendWakePush(promise.client_pubkey, _holdMs).catch(() => {});   /* 0.88.1: the window actually held */
       }
-      return null;  // HOLD — reconnect-poll replays it
+      jitLookAtOnce(promise.client_pubkey, paymentHashHex);   // 0.147.0: the link is up — the same replay, now, for this payment (the poll no longer the first to look)
+      return null;  // HOLD — the look at once or the reconnect-poll replays it
     }
   } catch (e) {
     console.error(`[LSPS2] handleInterceptedHtlc threw: ${e.message} — defaulting RESUME`);
@@ -5688,7 +5733,11 @@ async function refreshRealChannelScids() {
 // v0.18: process held HTLCs for a wallet that just came online. Iterates
 // pendingHtlcsForOfflineWallets, runs the standard openChannel+forward
 // flow for each match.
-async function processPendingHtlcsForPubkey(pubkeyHex) {
+async function processPendingHtlcsForPubkey(pubkeyHex, opts) {
+  // 0.147.0: the look at once (jitLookAtOnce) names ONE parked payment and asks for the shorter window; the poll
+  // passes nothing and runs exactly as before.
+  const _only = (opts && opts.only) ? String(opts.only).toLowerCase() : null;
+  const _atOnce = !!(opts && opts.at_once);
   // D-1 2c replay gate: registry "online" (HTTP re-register) can precede the
   // wallet's Lightning P2P link to LND coming back. Replaying before the peer
   // is live drives openChannelAndForward into a ghost-peer FAIL (EXPIRY_TOO_SOON
@@ -5706,6 +5755,10 @@ async function processPendingHtlcsForPubkey(pubkeyHex) {
   // proceed when the wallet has made a pubkey-bearing HTTP request within
   // the activity window; the wake push is already out and foregrounding
   // produces that request (pending poll / prefs / register_secret).
+  if (_atOnce && !walletRecentlyActive(pubkeyHex, jitLookAtOnceWindowMs())) {
+    console.log(`[LSPS2] look at once: wallet ${pubkeyHex.slice(0,16)}… not heard within ${Math.round(jitLookAtOnceWindowMs()/1000)}s — the payment stays parked for the poll`);
+    return;
+  }
   if (!walletRecentlyActive(pubkeyHex)) {
     if (isWalletOnline(pubkeyHex)) console.log(`[LSPS2] held HTLC for ${pubkeyHex.slice(0,16)}… — socket alive but no wallet activity in ${Math.round(ACTIVE_WINDOW_MS/1000)}s (last: ${(walletLastActiveMs.get(pubkeyHex)? Math.round((Date.now()-walletLastActiveMs.get(pubkeyHex))/1000)+'s ago':'never')}) — waiting for the wallet to prove it is awake`);
     return;
@@ -5713,6 +5766,8 @@ async function processPendingHtlcsForPubkey(pubkeyHex) {
   try { SM.emit('replay_started', { pubkey: pubkeyHex }); } catch (_) {}
   for (const [paymentHashHex, held] of pendingHtlcsForOfflineWallets) {
     if (held.client_pubkey.toLowerCase() !== pubkeyHex.toLowerCase()) continue;
+    if (_only && String(paymentHashHex).toLowerCase() !== _only) continue;   // 0.147.0: the look at once touches the payment just parked and no other
+    if (_atOnce && held.kind === 'forward') continue;                        // 0.147.0: … and only a JIT payment; a payment parked for a channel coming back keeps the poll's rhythm
     // B-1v2: forward-kind holds (existing channel, peer was offline) replay
     // by simply RESUMEing -- LND forwards over the now-live channel. Requires
     // the CHANNEL active, not just the peer; if not yet, skip this tick
@@ -5809,7 +5864,9 @@ async function processPendingHtlcsForPubkey(pubkeyHex) {
       incoming_amount_msat: held.incoming_amount_msat,
       outgoing_expiry: held.outgoing_expiry,
     } ];
-    console.log(`[LSPS2] wallet ${pubkeyHex.slice(0,16)}… back online — processing held HTLC ${paymentHashHex.slice(0,16)}… (${_jitEntries.length} shard(s))`);
+    console.log(_atOnce
+      ? `[LSPS2] wallet ${pubkeyHex.slice(0,16)}… awake — processing held HTLC ${paymentHashHex.slice(0,16)}… at once (${_jitEntries.length} shard(s))`   // 0.147.0
+      : `[LSPS2] wallet ${pubkeyHex.slice(0,16)}… back online — processing held HTLC ${paymentHashHex.slice(0,16)}… (${_jitEntries.length} shard(s))`);
     inFlightOpens.add(held.promise_ref);
     // B-18: rebuild the aggregate so B-15's forward (Σ − fee) and the
     // settle-all path cover EVERY shard, exactly as on the live path.
@@ -8258,8 +8315,19 @@ async function leaseCycle() {
 // (flagged stale) up to RATES_STALE_SECONDS, then 503.
 const RATES_TTL_MS   = parseFloat(process.env.RATES_TTL_SECONDS   || '120')  * 1000;
 const RATES_STALE_MS = parseFloat(process.env.RATES_STALE_SECONDS || '3600') * 1000;
+// 0.147.2 (S74 Wed 2026-12-02 — a report that a wallet could not be set to a currency: the wallet refuses a code its
+// provider does not quote, and this list had 22 codes; 0.147.3 words this note again and changes nothing else):
+// THE LIST IS EVERY NATIONAL CURRENCY THE PRICE SOURCE QUOTES — the 22 as
+// they were, in their order, and 23 more (45). Left out on purpose: VEF (retired in 2018; the source still lists it),
+// the three that are not a country's money (XDR, XAG, XAU), and the source's coin and bitcoin-unit codes. A provider
+// that sets RATES_UPSTREAM itself keeps its own list. The wallet's own table of regions is not touched by this: no
+// wallet changes the currency it shows because of this list.
+// ── the rates list (0.147.2)
+const RATES_CODES = 'usd,eur,gbp,jpy,cad,aud,chf,cny,inr,brl,mxn,krw,sek,nok,dkk,pln,czk,zar,try,nzd,sgd,hkd,' +
+  'aed,ars,bdt,bhd,bmd,clp,gel,huf,idr,ils,kwd,lkr,mmk,myr,ngn,php,pkr,rub,sar,thb,twd,uah,vnd';
+// ── end of the rates list
 const RATES_UPSTREAM = process.env.RATES_UPSTREAM ||
-  'https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd,eur,gbp,jpy,cad,aud,chf,cny,inr,brl,mxn,krw,sek,nok,dkk,pln,czk,zar,try,nzd,sgd,hkd';
+  'https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=' + RATES_CODES;
 let ratesCache = null;    // { rates: {USD: n, ...}, fetched_at_ms }
 let ratesFetching = null; // single-flight promise
 

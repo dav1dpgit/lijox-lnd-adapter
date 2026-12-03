@@ -38,7 +38,8 @@ without the bit get the publish-first open, unchanged.
 released; a `held` channel with the wallet's balance > 0 → published (the promise is kept); `held`, empty and idle ten
 minutes → abandoned; a channel gone from LND that this adapter did not abandon → `orphan`, RED on the Console (if the
 wallet had claimed, the provider owes it); `paid` → published; `published` → sent again every ten minutes until one
-confirmation; stray leases released. `GET /v1/jit-funding/status` answers a wallet's question about its own record — the
+confirmation (read from LND's transaction list — `/lnrpc.Lightning/GetTransactions`; a key without it: see **0.147.1.**
+below); stray leases released. `GET /v1/jit-funding/status` answers a wallet's question about its own record — the
 engine's audit drops a channel it owns nothing in only when this provider says `abandoned`.
 
 **The guard.** A held-funding failure counts in its own column (`abandoned_24h`) and toward the wallet's own block, never
@@ -1221,3 +1222,91 @@ console-style.test.js (no style attribute, no grey pane, the text-size line, the
 class in the stylesheet); console-layout.check.mjs at the desk and the phone width (no CSP refusal, pane names 13 px,
 table text 13 px, ids 12 px, nothing above 18 px, a wallet id and a name bright, labels grey). (6) NOT LOOKED AT WITH
 LIVE CONTENT: the panes that are empty in the stand-in snapshot (PL, Float, Tower, NWC, Unconfirmed on-chain).
+
+**0.147.0.** A JIT payment parked while its wallet is awake: the look at once. (1) WHAT WAS SEEN (the operator's
+test, 2026-12-02): a JIT payment of 72,200 sats took 7.8 s; for 3.32 s of it the payment lay parked at the receiving
+wallet's provider, from "HOLDING" to "back online — processing held HTLC", while the wallet was awake (it had bought
+the promise 12 s before). (2) WHY: since 0.54.1 every JIT payment is parked and only the reconnect poll opens — every
+5 s — when the wallet is a connected peer and was heard within 75 s. Both were true at the parking; the wait was the
+poll's timer, 0 to 5 s on every JIT receive with an amount. (3) THE CHANGE: the parking for a wallet whose link is up
+asks for the same replay at once (`jitLookAtOnce`), on the next turn of the loop: the same opener; only the payment
+just parked; the wallet heard within 75 s less the poll's interval (70 s), so that it begins no opening the poll's
+next tick would not have begun. A payment it does not open stays parked for the poll, the wake push and the refund
+timer, as before. (4) WHAT IT DOES NOT CHANGE: the parking itself, the two conditions, the poll, the refund timer, the
+wake push, the guard against two openings, the opening, the held funding, the JIT guard, the parking for a wallet
+whose link is down, a payment without an amount (its own path: 8 s of silence by default, then an opening without
+the parking when the link is up). (5) WHEN THE WALLET'S LINK DROPS — run on the code as written
+(jit-look-at-once.test.js E): already down when the replay looks → the payment stays parked; gone at the opening
+function's own check a moment later → failed back to the payer, not parked; it drops DURING the opening → parked
+again and opened when the wallet is back, if 18 blocks are left before the payment's expiry and LND made no channel in
+the failed try (else failed back; a channel left pending keeps the one-opening-per-promise count, and the next try is
+refused); it drops AFTER the channel is open and before the wallet has claimed → failed back to the payer, the held
+funding abandoned, one failed opening counted for the wallet (two within 24 h block that wallet from JIT for 24 h) —
+or, when LND still owns the payment to the wallet after its time limit, the payer's payment is held and LND asked.
+(6) THE COST OF LOOKING SOONER: the opening and the wallet's exchange take about 2.4 s; a wallet that drops inside
+them ends as in (5). Those 2.4 s began at the poll's tick; they begin at the parking now. A wallet that drops in the
+seconds before the tick used to stay parked and be paid on its return; the same drop can now fall inside the opening.
+The window is the same length and starts nearer the wallet's last sign of life. (7) NOT SEEN ON A BOX until both of
+the operator's nodes run it: one JIT receive on each, the journal from "HOLDING" to "… at once".
+
+**0.147.1.** A published funding whose record was never closed: the read that got no answer. (1) WHAT WAS SEEN (the
+operator's second node, 2026-12-02): four records in `jit-held-funding.json` in state `published`, the highest sent to
+LND 725 times over 133.7 hours, the journal saying "(not yet in a block)" each time. LND's own list showed all four
+fundings in blocks, 3 to 720 confirmations, and each channel had been open. (2) THE CAUSE, READ IN THE BYTES: the sweep
+closes a published record when `GET /v1/transactions` shows the funding with one confirmation. That node's key had no
+`/lnrpc.Lightning/GetTransactions` (it was baked from `bake-permissions-nodelegate.json`, which did not carry the read);
+LND answered `{"code":2, "message":"permission denied", "details":[]}`; the adapter's read took `r.transactions || []`
+— an empty list for ANY body — and answered 0; and the sweep's `catch (_) { confs = 0; }` did the same for a read that
+threw. Nothing in the journal, the start-up probe or the Console's "JIT funding" pane said this read had failed. (One
+place does name the same missing right, for its own read: the Console's "Unconfirmed on-chain" pane, since 0.71.1 —
+"GetTransactions: … — add lnrpc.Lightning/GetTransactions and walletrpc.WalletKit/PendingSweeps to the macaroon". By the
+code that pane showed it on that node; the pane was not looked at there.) (3) WHAT IT COST: no money
+and no channel. A resend of a transaction LND already knows is accepted as done ("already", "exists", "duplicate").
+The cost was a journal that said something untrue for five days, four records that never closed, and one pointless
+call to LND per record every ten minutes. It also hid what the words would otherwise mean: a funding that truly is not
+in a block looked exactly the same. (4) THE REPAIR: (a) lij-adapter.js — the read throws when LND's answer is an error
+body, with LND's reason ("the key lacks /lnrpc.Lightning/GetTransactions" for the three words the probe takes for a
+missing right); a list without the transaction is still 0. (b) jit-funding.js — the sweep keeps the reason of a failed
+read; the record stays `published` and is still sent again every ten minutes (that resend protects a funding that
+really is not in a block, and without an answer the adapter cannot tell the two apart), but the line says
+"(LND would not say whether it is in a block — <reason>)"; one line when the read stops answering (with MANUAL
+ATTENTION and the repair when the key is the cause, a plain line otherwise), one when it answers again; the read is
+tried once at the start ("[JIT-HOLD] key probe: LND does not answer the read …"). (c) `bake-permissions-nodelegate.json`
+carries the read (42 names); MACAROON.md has the section. (d) The Console's snapshot of the held fundings gains
+`confirm_read_ok` (true / false / null before the first read) and `confirm_read_why`; `/health` and `get_info` say what
+they said (the reason can carry LND's own error words and stays off the public answer). (5) WHAT DID NOT CHANGE:
+holding the funding does not depend on this read — the six required RPCs are the same six, and a key without the read
+still holds. The Console's "JIT funding" pane is unchanged (it shows the record's state and "sent again N×" as before;
+it does not yet show the failed read — the two fields are there for it). (6) ON THE OPERATOR'S NODES: the second node's key was baked again that day
+under 0.147.0 and the sweep closed all four records at the restart ("is in a block (724 conf) — done", 706, 558, 7);
+the first node's key has the read. 0.147.1's new lines have therefore not been seen on a box, and should not be: they
+appear only on a key without the read or an LND that fails. SEEN HERE: the adapter itself, started against a stand-in
+LND that answers the transaction list with that node's own 55 bytes, wrote the start-up line with the right's name,
+after the line that it can hold a funding (a one-off run of the check script's boot; the check script's own stand-in
+answers a body with no error and no list, and pins that the line is then NOT written).
+
+**0.147.2.** A wallet could not be set to a currency its provider does not quote: the list of currencies a provider
+quotes. (1) WHAT WAS SEEN (a report, 2026-12-02): on a new wallet, Dials → Display currency → Other → a code outside
+the list did not take. (2) THE CAUSE, READ IN THE BYTES: the wallet shows only a currency its provider quotes (GET
+/rates; the picker answers "<code> isn't in
+your LSP's rate list — keeping USD" for any other), and this adapter asked the price source for a fixed list of 22
+codes — `RATES_UPSTREAM`'s default. The source quotes more. (3) THE CHANGE: the default list is every
+national currency the source quotes: the 22 as they were, in their order, and AED ARS BDT BHD BMD CLP GEL HUF IDR ILS
+KWD LKR MMK MYR NGN PHP PKR RUB SAR THB TWD UAH VND (45). Left out on purpose: VEF (retired in 2018, still listed by
+the source), XDR, XAG and XAU (no country's money), and the source's coin and bitcoin-unit codes. One request to the
+source as before; nothing else in the fetch is changed. A provider that sets `RATES_UPSTREAM` in its settings keeps its
+own list. (4) WHAT IT DOES NOT DO: it changes no wallet's currency. The wallet's own table of regions (which currency a
+phone's region starts in) names only the 22 old codes, so a wallet that has made no pick shows what it showed; a wallet
+that has picked keeps its pick. The ruling that day: a wallet in use is never moved to another currency;
+a brand-new setup is asked once, and never again — that is a wallet page change, not in this release. (5) ALSO WIDER
+NOW: wherever this adapter answers a rate by its code — a shop's Register quote, a Subscriptions plan's rate — it can
+answer for any of the 45. Which codes the wallet OFFERS in those places is the wallet's own list, not read for this
+release. (6) KNOWN ROUGHNESS, IN THE WALLET, NOT HERE: the three formatters read in the wallet page print two decimals
+for every currency but JPY; VND, IDR, CLP and KRW have none in daily use, KWD and BHD have three. The figure is
+right; its decimals are not the currency's own. (7) BEFORE THE RIDE the source was asked from the box with the whole list (the ride's first command),
+because a list the source refused would leave a restarted adapter with no rates at all.
+
+**0.147.3.** Wording only. The notes of 0.147.2 — in this file, in RELEASES.md and above the rates list in
+lij-adapter.js — are written again; that comment is the only difference in lij-adapter.js, and nothing the adapter
+does is changed. docs/umbrel-operator-guide.md is its third release (the Lightning app's own LND 0.21.8 as the
+starting point, the direct way in first, the key by ops/rebake.py, a service file for an Umbrel).

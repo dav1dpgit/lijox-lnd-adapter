@@ -19,7 +19,7 @@ result goes into `LIJ_ADAPTER_MACAROON_HEX` in your .env.
 | lnrpc.Lightning/WalletBalance | onchain reserve guard |
 | lnrpc.Lightning/GetChanInfo, QueryRoutes | route building |
 | lnrpc.Lightning/ListPeers, ConnectPeer | critical-peer keepalive, wallet checks |
-| lnrpc.Lightning/GetTransactions, walletrpc.WalletKit/PendingSweeps | 0.71.1 console: the Unconfirmed on-chain pane (read-only; the pane says so if they are missing) |
+| lnrpc.Lightning/GetTransactions, walletrpc.WalletKit/PendingSweeps | 0.71.1 console: the Unconfirmed on-chain pane (read-only; the pane says so if they are missing). **GetTransactions is also the read that closes a held funding's record (0.124.0+, jit-funding.js): once a JIT channel's funding is published, the adapter reads LND's transaction list to see it in a block. A key without it holds and publishes fundings as it should, but no record is ever closed and each funding is sent again every ten minutes — from 0.147.1 the journal says so at the start and in each resend's line (see the 2026-12-02 section).** |
 | lnrpc.Lightning/ForwardingHistory, ClosedChannels, ChannelBalance | 0.72.0 console: PL (routing fees, close classification) and channel balances — read-only; the PL card names any of these it lacks |
 | lnrpc.Lightning/LookupInvoice | payment forensics, LNURLp |
 | lnrpc.Lightning/OpenChannelSync | JIT channel opens |
@@ -157,6 +157,27 @@ delegate RPC names was rejected by a newer LND build (`invalid permission action
 The delegate REFUND path still calls it (`POST /v1/channels/transactions`) — DOCKET 0.65.0: move the refund pay to
 `/v2/router/send` (SendPaymentV2) so the full list bakes on every LND build. Until then, omit SendPaymentSync on such
 nodes and expect delegate refunds to fail there.
+
+## 2026-12-02 — the no-delegate list gains `/lnrpc.Lightning/GetTransactions` (0.147.1)
+
+A published JIT funding's record is closed when LND's transaction list shows the funding in a block. That is one read,
+`/lnrpc.Lightning/GetTransactions` (REST `GET /v1/transactions`; nothing is written or spent). `bake-permissions.json`
+has carried it since 0.71.1 (for the Console's pane); `bake-permissions-nodelegate.json` did not, and now does (42 names).
+
+What a key WITHOUT it does (found 2026-12-02 on a box running such a key): LND answers the read "permission denied";
+up to 0.147.0 the adapter took that answer for "no confirmations", so four fundings 3 to 724 blocks deep stayed
+"published" in `jit-held-funding.json` and each was sent to LND again every ten minutes, for up to five days, under the
+journal words "not yet in a block". No money was at risk: LND knew every one of the transactions and each channel was
+open. From 0.147.1 the adapter says it:
+
+- at the start: `[JIT-HOLD] key probe: LND does not answer the read that tells when a published funding is in a block — the key lacks /lnrpc.Lightning/GetTransactions. …`
+- once when the read stops answering while the adapter runs: the same sentence after `[JIT-HOLD] MANUAL ATTENTION:`
+- in each resend's line: `(LND would not say whether it is in a block — the key lacks /lnrpc.Lightning/GetTransactions)` in place of `(not yet in a block)`
+- once when it answers again: `[JIT-HOLD] the read that tells when a published funding is in a block answers again`
+
+Holding the funding does NOT depend on this read (the six RPCs of the row above are the required ones, unchanged), so a
+key without it still holds. The repair is a key baked again from either list in this folder. After the restart the
+sweep reads LND for each open record and closes it: `[JIT-HOLD] funding <txid>:<n> is in a block (N conf) — done`.
 
 ## 2026-11-15 — the no-delegate list gains `/lnrpc.Lightning/GetNodeInfo` (0.130.0)
 

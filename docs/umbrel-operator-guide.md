@@ -3,26 +3,42 @@
 Makes your Umbrel's LND a LIJOX Lightning service provider: wallets that speak the LIJOX standard (LiJ and others)
 open channels with it, receive while offline, and keep their Black start kits with it.
 
-**Status: second release. Steps 1–9 were run on a Raspberry Pi Umbrel on 2026-11-11 with LND (Terminus) 0.21.6; on
-2026-11-12 the same Pi took the 0.21.8 image below (over the 0.21.6 one), a LiJ wallet received into a new channel there
-(private, static remote key, zero-conf) and paid out over it. Not yet run on a PC.** Do it with the publisher on a call.
+**Status: third release, 2026-12-03.**
+
+- **Run:** a Raspberry Pi Umbrel. It took LND (Terminus) 0.21.6 on 2026-11-11 and the 0.21.8 image below on
+  2026-11-12, and has served LiJ wallets on it since, with the adapter's releases since then: wallets receive into new
+  channels there (private, static remote key, zero-conf) and pay out over them.
+- **Not yet run:** an Umbrel Home or another PC (the image is built for both machine types). The swap starting from
+  the Lightning app's own LND 0.21.8 (ours started from 0.21.6). A first adapter install by exactly these steps (ours
+  was installed earlier and updated in place). The direct way in on an Umbrel — our Pi's way in is a Cloudflare tunnel.
 
 ## Before you start
 
 1. **LND (Terminus)**, not the Lightning app's stock LND. It is LND 0.21.8 with one patch that opens the channels
    LIJOX wallets ask for (zero-conf, no anchors): [the patch, 62 lines](https://github.com/dav1dpgit/lnd/commit/cf8f0d2cbdf380e038f180aa9adb5c4377f95f83).
-   It keeps your data and your channels. Your Lightning app must be on LND 0.21.6 first. 0.21.8 does not change LND's
-   database, so going back to the app's stock 0.21.6 stays possible.
-2. **Bitcoin on-chain in LND's wallet**, plus public channels with room to send out.
-3. **A way in.** LiJ is a web wallet, so the adapter needs a public `https://` and `wss://` address. With Cloudflare:
-   a tunnel with two public names — one to `http://localhost:7000`, one to `http://localhost:7001`.
+   It keeps your data and your channels. Your Lightning app must be on LND 0.21.8 first — the App Store's version
+   today. It is the same LND version as the app's own, and going back is one file copy.
+2. **Bitcoin on-chain in LND's wallet**, plus public channels with room to send out. The adapter opens a wallet's
+   channel from that on-chain balance, and opens none while the confirmed balance is under 2,000,000 sats (yours to
+   change: `JIT_MIN_ONCHAIN_RESERVE_SATS`).
+3. **A way in.** LiJ is a web wallet, so the adapter needs a public `https://` and `wss://` address: two names on a
+   domain of yours. Direct is the first choice; Cloudflare is another option — see "The way in".
+4. **Node.js 20 or newer and git**, found the way the service will find them. Both must answer:
+```
+bash -lc 'node --version'
+```
+```
+git --version
+```
 
 ## Install LND (Terminus)
 
-1. Check the Lightning app is on `v0.21.6-beta`.
+1. Check the Lightning app is on `lightninglabs/lnd:v0.21.8-beta`.
 ```
-grep -n "lnd:" ~/umbrel/app-data/lightning/docker-compose.yml
+grep -n "image:.*lnd" ~/umbrel/app-data/lightning/docker-compose.yml
 ```
+   A lower version: update the Lightning app in the App Store first. A higher version: stop here — LND (Terminus) for
+   that version has to be published first; tell the publisher.
 2. Pull the image.
 ```
 sudo docker pull ghcr.io/dav1dpgit/lnd-terminus:v0.21.8-beta@sha256:467e29656f9133dc196c87bcbcdd4c555bb00485063a58037c3de0f0ce904df3
@@ -37,9 +53,10 @@ sudo cp -p ~/umbrel/app-data/lightning/docker-compose.yml ~/umbrel/app-data/ligh
 ```
 5. Change the LND line.
 ```
-sudo sed -i 's|lightninglabs/lnd:v0.21.6-beta@sha256:54b3c87ad0bc3fea3fab8af23ace6421147ea97e6b56bf3911592d7853c185b8|ghcr.io/dav1dpgit/lnd-terminus:v0.21.8-beta@sha256:467e29656f9133dc196c87bcbcdd4c555bb00485063a58037c3de0f0ce904df3|' ~/umbrel/app-data/lightning/docker-compose.yml
+sudo sed -i 's|lightninglabs/lnd:v0.21.8-beta@sha256:[0-9a-f]*|ghcr.io/dav1dpgit/lnd-terminus:v0.21.8-beta@sha256:467e29656f9133dc196c87bcbcdd4c555bb00485063a58037c3de0f0ce904df3|' ~/umbrel/app-data/lightning/docker-compose.yml
 ```
-6. Check: exactly one line differs.
+6. Check: exactly one line differs — the old one names `lightninglabs/lnd`, the new one `lnd-terminus`. No line
+   printed means nothing was changed: go back to step 1.
 ```
 diff ~/umbrel/app-data/lightning/docker-compose.yml.bak-stock ~/umbrel/app-data/lightning/docker-compose.yml
 ```
@@ -66,26 +83,110 @@ To go back to stock LND: copy `docker-compose.yml.bak-stock` over `docker-compos
 
 ## Install the adapter
 
-1. Follow the repository's [README](../README.md), steps 1–6, in a folder in your home (`~/lij-adapter`), not `/opt`.
-2. On an Umbrel, `lncli` is `sudo docker exec lightning_lnd_1 lncli`. Use it for the key ([MACAROON.md](../MACAROON.md)).
-3. In `.env`, these lines differ from the example:
+The repository's [README](../README.md) has the general install. On an Umbrel, do it in this order. `lncli` here is
+`sudo docker exec lightning_lnd_1 lncli`.
+
+1. **The code** — README step 1, in a folder in your home, not `/opt`:
+```
+git clone https://github.com/dav1dpgit/lijox-lnd-adapter ~/lij-adapter
+```
+   Then, in `~/lij-adapter`, the rest of that step: the newest tag, the hash check, `npm ci`.
+2. **The settings** — README step 3: copy `config.env.example` to `.env`, mode 600, and fill the six required values.
+   `NODE_HOST` is the part after `@` in the `uris` of `lncli getinfo`; `WS_ALLOWED_ORIGINS` is
+   `https://lightninginajar.xyz`. Leave the example's own `#LIJ_ADAPTER_MACAROON_HEX=` line as it is. Then add these
+   lines at the end of `.env` — they differ from the example on an Umbrel:
 ```
 LND_ENDPOINT=https://127.0.0.1:8080
 LND_GRPC_ENDPOINT=127.0.0.1:10009
 LND_TLS_CERT_PATH=/home/umbrel/umbrel/app-data/lightning/data/lnd/tls.cert
 LSPS2_COMMITMENT_TYPE=STATIC_REMOTE_KEY
 LEASE_LNCLI=docker exec lightning_lnd_1 lncli
+LIJ_ADAPTER_MACAROON_HEX=
 ```
-4. Run the service as user `umbrel`, with `ExecStart=/bin/bash -lc 'exec node /home/umbrel/lij-adapter/lij-adapter.js'`.
+3. **The key** — in place of README step 2. The helper asks LND for a key with only the rights the adapter needs
+   ([MACAROON.md](../MACAROON.md) lists them and why), tries it, and writes it into the empty last line above. It
+   prints counts, never the key. It must end with `DONE`.
+```
+python3 ~/lij-adapter/ops/rebake.py ~/lij-adapter/bake-permissions-nodelegate.json ~/lij-adapter/.env "docker exec lightning_lnd_1 lncli"
+```
+4. **First start** — README step 4: run it by hand until it prints `[Doctor] all checks passed.`, then stop it with
+   Ctrl-C.
+```
+cd ~/lij-adapter && node lij-adapter.js
+```
+5. **The way in** — the next section.
+6. **The service.** Not the README's step 6: that one is for an install under `/opt`. This one runs in your home
+   folder and keeps trying every 10 seconds until LND answers — on our Pi that takes about 8 minutes after a power cut.
+```
+printf '%s\n' '[Unit]' 'Description=LIJOX Adapter' 'After=network-online.target docker.service' '' '[Service]' 'User=umbrel' 'WorkingDirectory=/home/umbrel/lij-adapter' "ExecStart=/bin/bash -lc 'exec node /home/umbrel/lij-adapter/lij-adapter.js'" 'Restart=always' 'RestartSec=10' '' '[Install]' 'WantedBy=multi-user.target' | sudo tee /etc/systemd/system/lijox-adapter.service
+```
+```
+sudo systemctl daemon-reload
+```
+```
+sudo systemctl enable --now lijox-adapter
+```
+```
+sudo journalctl -u lijox-adapter -n 150 --no-pager
+```
+
+## The way in
+
+Two public names, one for each port: the API name to port `7000`, the WebSocket name to port `7001`. They are your
+`PUBLIC_HTTPS_URL` (`https://…`) and `PUBLIC_WSS_URL` (`wss://…`) in `.env`. A proxy or tunnel installed from the
+App Store runs in a container, where `localhost` is the container and not your Umbrel: point it at the Umbrel's LAN
+address (the one you use for ssh), written `<LAN address>` below.
+
+**Direct — the first choice.** The encryption ends on your own Umbrel, so nobody in between can read the traffic,
+and wallets show your provider as "direct". Add this line to `.env`:
+```
+PUBLIC_REACH=direct
+```
+The connection reaches your Umbrel one of two ways:
+
+- **Your router forwards it.** Your home's address is then visible to wallets. This does not work when your internet
+  provider shares one address among customers.
+- **A small rented server passes it on unopened.** Your home's address stays out of it. The kit is in
+  [ops/relay](../ops/relay/README.md); it was written for a plain Linux box with Caddy and has not been run on an
+  Umbrel.
+
+**Zoraxy — the program on the Umbrel that holds the certificates.** From the App Store, with your router forwarding.
+
+1. Point the two names at your home's public address.
+2. On your router, forward port 80 to the Umbrel's port 41080 and port 443 to its port 41443 (the ports the Umbrel's
+   Zoraxy listens on).
+3. In Zoraxy, two proxy rules: the API name to `<LAN address>:7000`, the WebSocket name to `<LAN address>:7001`, each
+   with a certificate from Zoraxy's own Let's Encrypt.
+
+**Cloudflare — another option.** A tunnel with two public hostnames, one to `http://<LAN address>:7000`, one to
+`http://<LAN address>:7001`. No port is opened at home, and `PUBLIC_REACH` stays out of `.env`. Cloudflare's servers
+end the encryption there: they can read what a wallet asks the API, not the Lightning traffic itself. Wallets show
+your provider as "cloudflare" and may prefer or refuse it.
 
 ## After install
 
-1. Check what the adapter tells wallets: `STATIC_REMOTE_KEY` and `true`.
+1. From outside your network, the API name answers:
+```
+curl -s https://<your API name>/health
+```
+2. Check what the adapter tells wallets: `STATIC_REMOTE_KEY` and `true`.
 ```
 curl -s -H "x-adapter-secret: $(grep -m1 -oP '^ADAPTER_SECRET=\K\S+' ~/lij-adapter/.env)" http://127.0.0.1:7000/lsps2/get_info | grep -oE '"(channel_type|words_recoverable)":[^,}]*'
 ```
-2. Tell the publisher your node's name. A first receive from a LiJ wallet is tested together.
-3. In the Lightning app's Advanced settings, set "max pending channels per peer" to 10. A wallet that moves its
+3. Join the registry — the list every LiJ wallet reads. Add these two lines to `.env` with your own name, then
+   restart the adapter. It registers at each start and every 6 hours.
+```
+NODE_NAME=<the name wallets will see>
+LIJOX_REGISTRIES=https://registry.lightninginajar.xyz,https://lij-worker.dp-a95.workers.dev
+```
+```
+sudo systemctl restart lijox-adapter
+```
+```
+curl -s https://lij-worker.dp-a95.workers.dev/lsps | python3 -m json.tool | grep -A12 "<the name wallets will see>"
+```
+4. Tell the publisher your node's name. A first receive from a LiJ wallet is tested together.
+5. In the Lightning app's Advanced settings, set "max pending channels per peer" to 10. A wallet that moves its
    balance to you opens a channel to your node. LND takes one such channel at a time from each wallet unless this
    number says more.
 
@@ -93,8 +194,13 @@ curl -s -H "x-adapter-secret: $(grep -m1 -oP '^ADAPTER_SECRET=\K\S+' ~/lij-adapt
 
 - **Do not update the Lightning app until LND (Terminus) for that version is published.** The app's update puts stock
   LND back — nothing is lost, and LiJ wallets stop taking new channels until you do steps 2–6 again with the new image.
-- After an umbrelOS update, check the adapter still runs: `systemctl status lijox-adapter`.
-- Back up `~/lij-adapter` (`.env` and the data folder) off the box.
+- **The adapter:** in `~/lij-adapter`, the README's update note (step 8) — fetch the tags, check out the new tag,
+  compare the hashes with its row in `RELEASES.md` — then `sudo systemctl restart lijox-adapter`. The journal's
+  banner names the version.
+- **After an umbrelOS update,** check the adapter still runs: `systemctl status lijox-adapter`. The service file
+  lives outside your home folder; if the update removed it, do step 6 of "Install the adapter" again. We have not yet
+  been through an umbrelOS update with the adapter installed.
+- Back up `~/lij-adapter` (`.env` and the data files beside the code) off the box.
 
 ## Stay online
 

@@ -522,6 +522,148 @@ t('c1 canHold: enabled, the key probed clean, and the wallet\'s bit — any one 
   assert.deepStrictEqual(REQUIRED_URIS.length, 6);
 });
 
+// ── the confirmations read (0.147.1) ──
+// Found on the operator's second node, 2026-12-02: its key had no /lnrpc.Lightning/GetTransactions, LND answered the
+// read "permission denied", the adapter took that for 0 confirmations — four fundings 3 to 724 blocks deep stayed
+// "published" and were sent again every ten minutes under the words "not yet in a block".
+const NO_RIGHT = 'the key lacks /lnrpc.Lightning/GetTransactions';
+const SAYS = 'LND does not answer the read that tells when a published funding is in a block';
+function readStandIn(first) {   // a stand-in whose confirmations read can be made to fail (`why`) or answer (`confs`)
+  const read = Object.assign({ why: '', confs: 0, asked: [] }, first || {});
+  const S = standIn({ txConfirmations: async (txid) => { read.asked.push(txid); if (read.why) throw new Error(read.why); return read.confs; } });
+  return { S, read };
+}
+async function toPublished(S) {
+  await S.jf.open({ client: CLIENT, sizeSats: SIZE, params: commonParams(), rail: 'lsps2', tag: 'T' });
+  assert.ok(S.jf.markPaid(CP)); assert.strictEqual((await S.jf.publish(CP, 'test')).ok, true);
+  S.setChans([{ channel_point: CP, remote_balance: '100000', pending_htlcs: [] }]);
+  assert.strictEqual(S.file().records[CP].state, 'published');
+}
+const linesWith = (S, s) => S.calls.log.filter((l) => l.includes(s));
+t('cr1 a key without the read: the record stays published, the journal says so ONCE with the right\'s name, each resend\'s line gives the true reason; when the read answers the record is closed', async () => {
+  const { S, read } = readStandIn({ why: NO_RIGHT });
+  await toPublished(S);
+  await S.jf.sweep(true);
+  assert.strictEqual(S.file().records[CP].state, 'published', 'no answer is not "in a block"');
+  assert.strictEqual(S.calls.publish.length, 1, 'ten minutes have not passed — nothing sent again');
+  const att = linesWith(S, SAYS);
+  assert.strictEqual(att.length, 1); assert.ok(att[0].startsWith('[JIT-HOLD] MANUAL ATTENTION: ' + SAYS + ' — ' + NO_RIGHT + '.'), att[0]);
+  assert.ok(att[0].includes('stays "published"') && att[0].includes('sent again every 10 minutes') && att[0].includes('bake it again from bake-permissions.json (MACAROON.md)'), 'what follows, and the repair');
+  assert.strictEqual(S.jf.snapshot().confirm_read_ok, false); assert.strictEqual(S.jf.snapshot().confirm_read_why, NO_RIGHT);
+  assert.deepStrictEqual(Object.keys(S.jf.capability()).sort(), ['enabled', 'feature_bit', 'key_ok', 'missing_rpcs'], 'what /health and get_info say is unchanged — the reason can carry LND\'s own error words and stays off the public answer');
+  // five more passes inside the ten minutes: no second line
+  for (let i = 0; i < 5; i++) { S.tick(61 * 1000); await S.jf.sweep(true); }
+  assert.strictEqual(linesWith(S, SAYS).length, 1, 'said once, not every minute'); assert.strictEqual(S.calls.publish.length, 1);
+  // ten minutes on: sent again (as before — it protects a funding that truly is not in a block), with the TRUE reason
+  S.tick(6 * 60 * 1000); await S.jf.sweep(true);
+  assert.strictEqual(S.calls.publish.length, 2, 'sent again after ten minutes');
+  const again = linesWith(S, 'PUBLISHED again (1)');
+  assert.strictEqual(again.length, 1); assert.ok(again[0].endsWith('(LND would not say whether it is in a block — ' + NO_RIGHT + ')'), again[0]);
+  assert.strictEqual(linesWith(S, 'not yet in a block').length, 0, 'never "not yet in a block" for a read that gave no answer');
+  assert.strictEqual(S.file().records[CP].state, 'published');
+  // the key is baked again: the read answers, 724 blocks deep
+  read.why = ''; read.confs = 724; S.tick(61 * 1000); await S.jf.sweep(true);
+  const f = S.file().records[CP];
+  assert.strictEqual(f.state, 'confirmed'); assert.strictEqual(f.confirmations, 724);
+  assert.strictEqual(linesWith(S, 'is in a block (724 conf) — done').length, 1);
+  assert.strictEqual(linesWith(S, '[JIT-HOLD] the read that tells when a published funding is in a block answers again').length, 1);
+  assert.strictEqual(S.jf.snapshot().confirm_read_ok, true); assert.strictEqual(S.jf.snapshot().confirm_read_why, '');
+  assert.ok(read.asked.every((x) => x === TXID), 'the sweep asked for the record\'s own transaction');
+});
+t('cr2 a read that ANSWERS 0: the old words stay — "(not yet in a block)", no attention line', async () => {
+  const { S } = readStandIn({ confs: 0 });
+  await toPublished(S);
+  await S.jf.sweep(true); S.tick(11 * 60 * 1000); await S.jf.sweep(true);
+  assert.strictEqual(S.calls.publish.length, 2);
+  const again = linesWith(S, 'PUBLISHED again (1)');
+  assert.strictEqual(again.length, 1); assert.ok(again[0].endsWith('(not yet in a block)'), again[0]);
+  assert.strictEqual(linesWith(S, SAYS).length, 0); assert.strictEqual(linesWith(S, 'would not say').length, 0); assert.strictEqual(linesWith(S, 'answers again').length, 0);
+  assert.strictEqual(S.jf.snapshot().confirm_read_ok, true); assert.strictEqual(S.file().records[CP].state, 'published');
+});
+t('cr3 LND failing for another reason: a plain line with LND\'s words (no MANUAL ATTENTION, no key repair); a changed reason is said again; the answer coming back is said once', async () => {
+  const { S, read } = readStandIn({ why: 'GetTransactions: wallet locked' });
+  await toPublished(S);
+  await S.jf.sweep(true); S.tick(61 * 1000); await S.jf.sweep(true);
+  let said = linesWith(S, SAYS);
+  assert.strictEqual(said.length, 1); assert.ok(said[0].startsWith('[JIT-HOLD] ' + SAYS + ' — GetTransactions: wallet locked.'), said[0]);
+  assert.ok(!said[0].includes('MANUAL ATTENTION') && !said[0].includes('bake it again'), 'a hand is not asked for when the key is not the cause');
+  read.why = 'connect ECONNREFUSED 127.0.0.1:8080'; S.tick(61 * 1000); await S.jf.sweep(true);
+  said = linesWith(S, SAYS); assert.strictEqual(said.length, 2); assert.ok(said[1].includes('ECONNREFUSED'));
+  read.why = NO_RIGHT; S.tick(61 * 1000); await S.jf.sweep(true);
+  said = linesWith(S, SAYS); assert.strictEqual(said.length, 3); assert.ok(said[2].startsWith('[JIT-HOLD] MANUAL ATTENTION: '));
+  read.why = ''; S.tick(61 * 1000); await S.jf.sweep(true); S.tick(61 * 1000); await S.jf.sweep(true);
+  assert.strictEqual(linesWith(S, 'answers again').length, 1); assert.strictEqual(S.file().records[CP].state, 'published', '0 confirmations, read and answered');
+});
+t('cr4 the start: a key without the read is named in the first lines; holding the funding stays ON; a key with it says nothing; hold OFF reads nothing', async () => {
+  const { S, read } = readStandIn({ why: NO_RIGHT });
+  const cap = await S.jf.boot();
+  const said = linesWith(S, SAYS);
+  assert.strictEqual(said.length, 1); assert.ok(said[0].startsWith('[JIT-HOLD] key probe: ' + SAYS + ' — ' + NO_RIGHT + '.'), said[0]);
+  assert.ok(said[0].includes('The key needs /lnrpc.Lightning/GetTransactions: bake it again from bake-permissions.json (MACAROON.md).'));
+  assert.strictEqual(cap.key_ok, true, 'the six required RPCs are there'); assert.deepStrictEqual(S.jf.capability().missing_rpcs, []);
+  assert.strictEqual(await S.jf.canHold(CLIENT), true, 'the funding is held as before — the read only closes records');
+  assert.strictEqual(S.jf.snapshot().confirm_read_ok, false);
+  assert.deepStrictEqual(read.asked, ['00'.repeat(32)], 'one read, for a transaction id LND cannot have');
+  assert.ok(linesWith(S, 'key probe: this provider can hold').length === 1, 'the line that the provider can hold is still there');
+  // the same failure met again by the sweep is not said twice
+  await toPublished(S); await S.jf.sweep(true);
+  assert.strictEqual(linesWith(S, SAYS).length, 1);
+  const ok = readStandIn({ confs: 0 }); await ok.S.jf.boot();
+  assert.strictEqual(linesWith(ok.S, SAYS).length, 0); assert.strictEqual(ok.S.jf.snapshot().confirm_read_ok, true);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jitf-'));
+  const asked = [];
+  const off = createJitFunding({ dataDir: dir, lnd: Object.assign({}, S.lnd, { txConfirmations: async (x) => { asked.push(x); return 0; } }), settings: { enabled: false }, log: () => {} }); await off.boot();
+  assert.deepStrictEqual(asked, []); assert.strictEqual(off.snapshot().confirm_read_ok, null, 'not read — never claimed either way');
+  assert.deepStrictEqual(REQUIRED_URIS.length, 6, 'the read is not made a seventh required RPC');
+});
+t('cr5 the adapter\'s own read, as written in lij-adapter.js: an error body throws with LND\'s reason; only a LIST answers a number', async () => {
+  const src = fs.readFileSync(path.join(__dirname, 'lij-adapter.js'), 'utf8');
+  const blk = src.match(/\/\/ ── the confirmations read \(0\.147\.1\)\n([\s\S]*?)\/\/ ── end of the confirmations read/);
+  assert.ok(blk, 'the read is in lij-adapter.js between its two marks');
+  const lbe = src.match(/const lndBodyError = \(r\) => [^\n]*\n/); assert.ok(lbe, 'lndBodyError as written');
+  let answer = null, calls = [];
+  const deps = new Function('lndGet', lbe[0] + 'return {' + blk[1] + '};')(async (p) => { calls.push(p); if (answer instanceof Error) throw answer; return answer; });
+  const X = 'AD'.repeat(32).toLowerCase().replace(/^ad/, 'Ad');   // mixed case: LND's tx_hash and the record's txid are compared without case
+  const ask = () => deps.txConfirmations(X);
+  // what the operator's second node answered, byte for byte
+  answer = JSON.parse('{"code":2, "message":"permission denied", "details":[]}');
+  await assert.rejects(ask(), (e) => e.message === NO_RIGHT);
+  answer = { error: { code: 2, message: 'cannot retrieve macaroon: cannot get macaroon: root key with id 4545 doesn\'t exist' } };
+  await assert.rejects(ask(), (e) => e.message === NO_RIGHT, 'a key LND no longer knows');
+  answer = { code: 14, message: 'wallet locked, unlock it to enable full RPC access', details: [] };
+  await assert.rejects(ask(), (e) => e.message === 'GetTransactions: wallet locked, unlock it to enable full RPC access');
+  answer = { code: 2, details: [] };
+  await assert.rejects(ask(), (e) => e.message === 'GetTransactions: no transaction list in LND\'s answer', 'an error code without words');
+  answer = null; await assert.rejects(ask(), (e) => /no transaction list/.test(e.message));
+  answer = 'permission denied'; await assert.rejects(ask(), (e) => /no transaction list/.test(e.message), 'not an object');
+  answer = new Error('connect ECONNREFUSED'); await assert.rejects(ask(), (e) => e.message === 'connect ECONNREFUSED', 'LND unreachable: the error is passed on, not turned into 0');
+  // a list
+  answer = { transactions: [] }; assert.strictEqual(await ask(), 0);
+  answer = { transactions: [{ tx_hash: 'cc'.repeat(32), num_confirmations: 9 }] }; assert.strictEqual(await ask(), 0, 'LND does not know the transaction: 0');
+  answer = { transactions: [{ tx_hash: 'cc'.repeat(32), num_confirmations: 9 }, { tx_hash: X.toUpperCase(), num_confirmations: 724 }] }; assert.strictEqual(await ask(), 724);
+  answer = { transactions: [{ tx_hash: X.toLowerCase() }] }; assert.strictEqual(await ask(), 0, 'known and not yet in a block');
+  answer = { transactions: [{ tx_hash: X.toLowerCase(), num_confirmations: '3' }] }; assert.strictEqual(await ask(), 3);
+  answer = {}; assert.strictEqual(await ask(), 0, 'no error and no list: an empty list, never a refusal');
+  assert.ok(calls.length > 0 && calls.every((p) => p === '/v1/transactions'));
+  // the probe and the read take the same three words for a missing right
+  assert.ok(src.includes("const isPerm = (r) => /permission denied|macaroon|unauthorized/i.test(lndBodyError(r));") && blk[1].includes('/permission denied|macaroon|unauthorized/i.test(m)'));
+});
+t('cr6 the source: the sweep no longer swallows a failed read; the permission lists and the key document carry the read', () => {
+  const jsrc = fs.readFileSync(path.join(__dirname, 'jit-funding.js'), 'utf8');
+  assert.ok(!jsrc.includes('catch (_) { confs = 0; }'), 'the silent catch is gone');
+  assert.ok(jsrc.includes("try { confs = await lnd.txConfirmations(rec.txid); } catch (e) { confs = 0; unread = "), 'a failed read is kept with its reason');
+  assert.ok(jsrc.includes("unread ? ('LND would not say whether it is in a block — ' + unread) : 'not yet in a block'"));
+  assert.strictEqual((jsrc.match(/lnd\.txConfirmations\(/g) || []).length, 2, 'two reads: the start and the sweep');
+  for (const [f, n] of [['bake-permissions.json', 47], ['bake-permissions-nodelegate.json', 42]]) {
+    const acts = JSON.parse(fs.readFileSync(path.join(__dirname, f), 'utf8')).permissions.map((p) => p.action);
+    assert.strictEqual(acts.length, n, f); assert.strictEqual(new Set(acts).size, n, f + ' names each call once');
+    assert.ok(acts.includes('/lnrpc.Lightning/GetTransactions'), f + ' carries the read');
+    for (const u of REQUIRED_URIS) assert.ok(acts.includes(u), f + ' carries ' + u);
+  }
+  const mac = fs.readFileSync(path.join(__dirname, 'MACAROON.md'), 'utf8');
+  assert.ok(mac.includes('## 2026-12-02 — the no-delegate list gains `/lnrpc.Lightning/GetTransactions` (0.147.1)') && mac.includes('(42 names)'));
+});
+
 // ── the guard ──
 t('g1 the guard: a held-funding failure counts in its own column and toward the wallet\'s block, never toward the arm or the halt', () => {
   const g = createJitGuard({ armAt: 2, haltAt: 3, walletAt: 2, log: () => {} });

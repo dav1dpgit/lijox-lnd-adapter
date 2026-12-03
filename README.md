@@ -1,6 +1,6 @@
 # LIJOX Adapter
 
-**Status: 0.146.2 (2026-11-30). Runs live on the author's two LND nodes and, since 2026-11-19, on an independent operator's Start9 node. No third-party audit.** Every release is an annotated git tag with each file's sha256 in `RELEASES.md`; the author's two nodes deploy a tag's files and compare their hashes to that table. `KNOWN-FINDINGS.md` records defects found in the field, with dates. `MACAROON.md` is the least-privilege LND macaroon recipe the adapter needs. This repository starts from a clean first commit; the private development history is not published.
+**Status: 0.147.3 (2026-12-03). Runs live on the author's two LND nodes and, since 2026-11-19, on an independent operator's Start9 node. No third-party audit.** Every release is an annotated git tag with each file's sha256 in `RELEASES.md`; the author's two nodes deploy a tag's files and compare their hashes to that table. `KNOWN-FINDINGS.md` records defects found in the field, with dates. `MACAROON.md` is the least-privilege LND macaroon recipe the adapter needs. This repository starts from a clean first commit; the private development history is not published.
 
 The standard the adapter implements is at [dav1dpgit/LIJOX](https://github.com/dav1dpgit/LIJOX); the wallet at [dav1dpgit/lightninginajar](https://github.com/dav1dpgit/lightninginajar).
 
@@ -64,7 +64,7 @@ WHAT YOU NEED BEFORE STARTING
 1. GET THE CODE — pinned to a release, verified
        git clone https://github.com/dav1dpgit/lijox-lnd-adapter && cd lijox-lnd-adapter
        git fetch --tags
-       git checkout v0.146.2         # the newest tag — the last row of RELEASES.md
+       git checkout v0.147.3         # the newest tag — the last row of RELEASES.md
    Verify integrity against that row (since 0.57.0 every row lists
    each file's own sha256; a file the row calls unchanged keeps the
    hash of the last row that named it):
@@ -149,6 +149,19 @@ WHAT YOU NEED BEFORE STARTING
      deliberately or leave the defaults. From 0.124.0 a held-funding
      failure (below) publishes nothing and is counted in its own
      column, never toward the halt.
+   - A JIT payment for a wallet that is awake (0.147.0): since 0.54.1
+     every JIT payment is parked and its channel is opened by the
+     reconnect poll (LSPS2_RECONNECT_POLL_SECS, 5 s) once the wallet
+     is a connected peer and was heard within the last 75 s. A wallet
+     that was awake at the parking waited for the poll's next tick, 0
+     to 5 s for nothing. Now the parking itself asks for the same
+     replay at once — for that payment only, and with the wallet heard
+     within (75 s less the poll's interval), so it begins no opening
+     the next tick would not have begun. The journal line of such an
+     opening reads "awake — processing held HTLC … at once" (the
+     poll's still reads "back online — …"). Nothing to set. A poll
+     interval of 75 s or more leaves no window: the poll alone, as
+     before.
    - Wallet trusts LSP (0.124.0): for a wallet that announces it
      (init feature bit 261 — LiJ engine v363+), a JIT channel's
      funding transaction is built and signed from your LND wallet but
@@ -171,6 +184,18 @@ WHAT YOU NEED BEFORE STARTING
      (144), floored at LSPS2_FUNDING_FEE_MIN_SAT_PER_VB (1), capped at
      LSPS2_FUNDING_FEE_MAX_SAT_PER_VB when set — until 0.124.0 it was
      a hard-coded 1 sat/vB.
+     When a published funding is in a block (0.147.1): the adapter
+     closes its record when LND's transaction list shows one
+     confirmation — one more read, /lnrpc.Lightning/GetTransactions,
+     in both permission lists. A key without it still holds and
+     publishes fundings, but no record is closed and each funding is
+     sent to LND again every ten minutes (harmless). Until 0.147.0
+     that happened without a word, under the journal words "not yet
+     in a block"; now the journal says "[JIT-HOLD] key probe: LND
+     does not answer the read that tells when a published funding is
+     in a block — the key lacks /lnrpc.Lightning/GetTransactions" at
+     the start, and each resend's line gives that reason. Bake the
+     key again from the list (MACAROON.md, the 2026-12-02 section).
    - Your money exposure: JIT opens spend YOUR onchain funds within
      the limits you set (CHANNEL_SIZE/MIN/MAX, JIT_MIN_ONCHAIN_
      RESERVE_SATS). Set them deliberately.

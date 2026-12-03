@@ -162,7 +162,24 @@ function createJitFunding(deps) {
   const FILE = dataDir ? path.join(dataDir, STATE_FILE) : null;
   const COPIES = dataDir ? path.join(dataDir, COPY_DIR) : null;
   let st = { records: {}, tombstones: {} };   // cp → record (cp = "txid:vout", display hex; a 'funding' record is keyed "pre:<lock_id>")
-  const capability = { enabled, key_ok: false, missing_rpcs: [], probed_at: 0 };
+  const capability = { enabled, key_ok: false, missing_rpcs: [], probed_at: 0, confirm_read_ok: null, confirm_read_why: '' };
+  // 0.147.1: THE CONFIRMATIONS READ. The sweep closes a published funding's record when LND's transaction list shows it
+  // in a block (lnd.txConfirmations). When that read gives no answer — a key without /lnrpc.Lightning/GetTransactions, or
+  // LND failing — the record cannot be closed, and the funding is sent again every REPUBLISH_MS (harmless: LND knows the
+  // transaction). That was done in silence, under the words "not yet in a block". It is SAID now: once when the read stops
+  // answering (and again if the reason changes), once when it answers again, and in every resend's own line. The line
+  // carries MANUAL ATTENTION only when a hand is needed (the key); an LND that failed for a moment gets a plain line.
+  // Holding the funding does not depend on this read and goes on.
+  const CONFIRM_HELP = 'Until it answers, a published funding\'s record stays "published" and the funding is sent again every ' + Math.round(REPUBLISH_MS / 60000) + ' minutes (harmless: LND knows the transaction).';
+  const KEY_HELP = ' The key needs /lnrpc.Lightning/GetTransactions: bake it again from bake-permissions.json (MACAROON.md).';
+  function noteConfirmRead(why, atBoot) {
+    const w = String(why || '').slice(0, 200);
+    const was = capability.confirm_read_ok, wasWhy = capability.confirm_read_why;
+    capability.confirm_read_ok = !w; capability.confirm_read_why = w;
+    const key = /the key lacks/.test(w);
+    if (w && (was !== false || wasWhy !== w)) log(`[JIT-HOLD] ${atBoot ? 'key probe: ' : (key ? 'MANUAL ATTENTION: ' : '')}LND does not answer the read that tells when a published funding is in a block — ${w}. ${CONFIRM_HELP}${key ? KEY_HELP : ''}`);
+    else if (!w && was === false) log('[JIT-HOLD] the read that tells when a published funding is in a block answers again');
+  }
   const live = new Set();     // channel points a flow is working on right now (the sweep leaves them alone — ten minutes at most)
   let lastSweep = 0;
   let loadFailed = '';
@@ -240,6 +257,9 @@ function createJitFunding(deps) {
     capability.key_ok = missing.length === 0; capability.missing_rpcs = missing; capability.probed_at = now();
     if (missing.length) log(`[JIT-HOLD] key probe: this provider CANNOT hold funding — the macaroon lacks ${missing.join(', ')}; every JIT open publishes first until the key is re-baked (MACAROON.md, 0.124.0)`);
     else log(`[JIT-HOLD] key probe: this provider can hold a JIT channel's funding until the wallet has claimed (wallets with feature bit ${FEATURE_BIT}); lease ${Math.round(lockSeconds / 3600)} h; the funding fee is LND's ${feeDials.target_conf}-block estimate, floor ${feeDials.min_sat_per_vb} sat/vB${feeDials.max_sat_per_vb ? ', cap ' + feeDials.max_sat_per_vb : ''}`);
+    // 0.147.1: the confirmations read is tried at the start too (a transaction id LND cannot have: a list that answers
+    // gives 0), so a key without the right is named in the first lines of the journal and not five days later.
+    try { await lnd.txConfirmations('00'.repeat(32)); noteConfirmRead('', true); } catch (e) { noteConfirmRead(String((e && e.message) || e || 'no answer'), true); }
     const n = Object.values(st.records).filter((r) => !ENDED.has(r.state)).length;
     if (n) log(`[JIT-HOLD] ${n} open record(s) from before the restart — the sweep reads LND for each`);
     return capability;
@@ -509,10 +529,11 @@ function createJitFunding(deps) {
       // (1) publishes first — a claim is never made to wait on the live skip
       if (rec.state === 'paid') { await publish(rec.cp, 'paid before a restart'); acted++; continue; }
       if (rec.state === 'published') {
-        let confs = 0;
-        try { confs = await lnd.txConfirmations(rec.txid); } catch (_) { confs = 0; }
+        let confs = 0, unread = '';   // 0.147.1: `unread` — LND gave no answer to the read; NOT the same as 0 confirmations
+        try { confs = await lnd.txConfirmations(rec.txid); } catch (e) { confs = 0; unread = String((e && e.message) || e || 'no answer').slice(0, 200); }
+        noteConfirmRead(unread, false);
         if (confs >= 1) { setState(rec, 'confirmed', { confirmed_at: now(), confirmations: confs }); acted++; log(`[JIT-HOLD] funding ${short(rec.txid)}:${rec.vout} is in a block (${confs} conf) — done`); continue; }
-        if (now() - (rec.last_publish_at || rec.published_at || 0) >= REPUBLISH_MS) { await publish(rec.cp, 'not yet in a block'); acted++; }
+        if (now() - (rec.last_publish_at || rec.published_at || 0) >= REPUBLISH_MS) { await publish(rec.cp, unread ? ('LND would not say whether it is in a block — ' + unread) : 'not yet in a block'); acted++; }
         continue;
       }
       if ((rec.state === 'held' || rec.state === 'abandoning' || rec.state === 'orphan' || rec.state === 'funded') && c) {
@@ -610,13 +631,13 @@ function createJitFunding(deps) {
     const day = now() - 86400000;
     const count = (s, since) => recs.filter((r) => r.state === s && (since == null || (r.updated || r.at) >= since)).length;
     return {
-      enabled, key_ok: capability.key_ok, missing_rpcs: capability.missing_rpcs.slice(), feature_bit: FEATURE_BIT, lock_hours: Math.round(lockSeconds / 3600), fee: Object.assign({}, feeDials),
+      enabled, key_ok: capability.key_ok, missing_rpcs: capability.missing_rpcs.slice(), confirm_read_ok: capability.confirm_read_ok, confirm_read_why: capability.confirm_read_why, feature_bit: FEATURE_BIT, lock_hours: Math.round(lockSeconds / 3600), fee: Object.assign({}, feeDials),
       held_now: count('held') + count('funded') + count('paid') + count('abandoning'), published_24h: count('published', day) + count('confirmed', day), abandoned_24h: count('abandoned', day), confirmed_24h: count('confirmed', day), orphans: count('orphan'),
       waiting_on_lnd: recs.filter((r) => r.state === 'funded' && r.verify_sent_at && (now() - r.at) >= FUNDED_STALE_MS).length, state_file_error: loadFailed, tombstones: Object.keys(st.tombstones).length,
       records: recs.sort((a, b) => (b.updated || b.at) - (a.updated || a.at)).slice(0, 60).map((r) => ({ cp: r.cp, client: r.client, size_sats: r.size_sats, rail: r.rail, state: r.state, at: r.at, updated: r.updated, fee_sat_per_vb: r.fee_sat_per_vb || 0, reason: r.reason || r.publish_error || r.abandon_error || r.open_error || '', republished: r.republished || 0, wallet_told: r.wallet_told })),
     };
   }
-  function capabilityReport() { return { enabled, key_ok: capability.key_ok, missing_rpcs: capability.missing_rpcs.slice(), feature_bit: Number(FEATURE_BIT) }; }
+  function capabilityReport() { return { enabled, key_ok: capability.key_ok, missing_rpcs: capability.missing_rpcs.slice(), feature_bit: Number(FEATURE_BIT) }; }   // public (/health, get_info) — the confirmations read's state (0.147.1) is NOT here: its reason can carry LND's own error words; it is in snapshot(), for the Console
 
   return { boot, canHold, open, markPaid, noteLadder, publish, abandon, sweep, status, snapshot, isBlocked, feeRate, feeDials, capability: capabilityReport, FEATURE_BIT, REQUIRED_URIS, _state: () => st, _live: () => live };
 }
