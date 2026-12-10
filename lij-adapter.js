@@ -1157,6 +1157,122 @@ for (const [name142, http142, path142, o142] of REST142) {
   }, o142.money ? { money: true } : undefined);
 }
 // (the end of the 0.142.0 registrations)
+// 0.149.0 (S76 Tue 2026-12-08, BOLT 12 Step 1 — the wallet repo's docs/design/bolt12/step1-r2.md section 9; the
+// operator's words: "1a and 1b together", "Go ahead and add to the registry field too, now", "Go."): THE PROVIDER'S PART
+// OF A WALLET PAYING AN OFFER. A wallet's request for an invoice and its answer are onion messages; LND passes one on
+// only to a node it is connected to and takes one only from a node it has a channel with. Two methods, inside the
+// Lightning connection only (onion-peers.js holds the rules; no web route, no money):
+//   lijox.onion_peers            the connected public nodes that take onion messages — never a wallet
+//   lijox.onion_connect {node}   connect to a node of the public graph, bounded
+// And the registry record's `rpc` list carries the word 'bolt12' while this node's LND passes onion messages
+// (registerWithRegistries): a wallet sees before it connects that offers can be paid through this provider.
+const { createOnionPeers } = require('./onion-peers');
+const onionPeers = createOnionPeers({
+  self: () => LOCAL_PUBKEY,
+  log: (m) => console.log(m),
+  getInfo: async () => lndGetOk('/v1/getinfo'),
+  listPeers: async () => (await lndGetOk('/v1/peers')).peers || [],
+  listChannels: async () => (await lndGetOk('/v1/channels')).channels || [],
+  // null = not in the public graph; [] = in it, with no address
+  nodeAddresses: async (pk) => {
+    const r = await lndGet('/v1/graph/node/' + pk);
+    const m = lndBodyError(r);
+    if (m) { if (/unable to find|not found/i.test(m)) return null; throw new Error(m.slice(0, 160)); }
+    return ((r && r.node && r.node.addresses) || []).map((a) => String((a && a.addr) || '')).filter(Boolean);
+  },
+  connect: async (pk, host) => {
+    const r = await lndPost('/v1/peers', { addr: { pubkey: pk, host }, perm: false, timeout: '12' });
+    const m = lndBodyError(r);
+    if (m && !/already connected/i.test(m)) throw new Error(m.slice(0, 160));
+    return true;
+  },
+});
+lijoxRpc.register('lijox.onion_peers', (caller) => onionPeers.peers(caller.pubkey));
+lijoxRpc.register('lijox.onion_connect', (caller, params) => onionPeers.connect(caller.pubkey, params));
+// (the end of the 0.149.0 registrations)
+// 0.150.0 (S76 Tue 2026-12-08, BOLT 12 Step 2a — the wallet repo's docs/design/bolt12/step2a-r2.md section 5; the
+// operator's words: "Agreed for the registry, and it should be a decision to enable for each LIJOX LSP", "Agreed." to a
+// payer at the same provider asking inside its connection, "Get all done to the end."): THE LINK TO THE OFFERS HELPER
+// (offers-link.js holds the rules; the helper is the repository lijox-offers, its own program on this box, which answers
+// a payer's request for an invoice for a wallet's offer while that wallet is closed). OFF unless OFFERS_ON=1 in the .env.
+// On: five methods inside the Lightning connection, each passed to the helper under the CALLER's own key; two answers
+// for the helper on this box behind the shared secret (the web handler, "0.150.0: the two answers"); and the word
+// 'offers' in the registry record while the helper answers (registerWithRegistries). No hold, wake, release or JIT
+// line is touched; no money moves and no invoice is made at LND by any of it.
+const { createOffersLink } = require('./offers-link');
+const offersLink = createOffersLink({
+  on: process.env.OFFERS_ON === '1',
+  helperUrl: process.env.OFFERS_HELPER_URL || 'http://127.0.0.1:8792',
+  secretFile: process.env.OFFERS_SECRET_FILE || '',
+  self: () => LOCAL_PUBKEY,
+  getInfo: async () => lndGetOk('/v1/getinfo'),
+  listChannels: async () => (await lndGetOk('/v1/channels')).channels || [],
+  // 0.151.0 (S76 Wed 2026-12-09, BOLT 12 Step 2b — the wallet repo's docs/design/bolt12/step2b-r2.md and -r3.md; the
+  // operator's words: "Go on 2b. All the way to the end."): A PAYMENT ON A WALLET'S CODE MAY OPEN A NEW CHANNEL. The
+  // rules are offers-link.js's (`jit`, `jitSweep`); these are the adapter's own parts they are made from — each one
+  // READ here, none changed: the room function every rail reads, the one opening fee, the promise map and its
+  // limits, the test "does this promise hold money or an open", the channel number maker. OFFERS_JIT=0 in the .env
+  // turns this off and leaves the rest of the offers link on. Off too while the JIT guard has halted new channels.
+  log: (m) => console.log(m),
+  roomMsat: async (wallet) => { const list = await lnurlpClientChannels(wallet); return (list && list.length) ? list[0].room_msat : 0n; },
+  // 0.152.0 (BOLT 12 Step 3, the receiving side): is a channel of this wallet active now — LND's own word, from the
+  // list every rail reads; and the wake push of kind `offer_waiting` ("A payment is waiting. Open LiJ to receive it.")
+  channelActive: async (wallet) => { const list = await lnurlpClientChannels(wallet); return !!(list && list.some((c) => c.active === true)); },
+  wake: (wallet) => sendWakePush(wallet, 0, 'offer_waiting', null, 86400),
+  jit: {
+    on: () => process.env.OFFERS_JIT !== '0' && !jitGuard.halted(),
+    blocked: (wallet) => jitGuard.walletBlocked(wallet),
+    fee: (amountMsat, wallet) => channelOpenFeeMsat(amountMsat, wallet),
+    limits: () => ({ min_msat: CONFIG.lsps2.min_payment_size_msat, max_msat: CONFIG.lsps2.max_payment_size_msat, min_shard_msat: CONFIG.lsps2.min_shard_msat,
+      total_cap: JIT_PROMISE_CAPS.total, quote_ms: CONFIG.lsps2.promise_validity_secs * 1000, reservation_ms: CONFIG.lsps2.reservation_validity_hours * 3600 * 1000 }),
+    promises: () => pendingJitBuys,
+    busy: (scid, promise) => jitPromiseBusy(scid, promise),
+    drop: (scid, promise) => { pendingJitBuys.delete(scid); if (promise && promise._b16_hash) promiseByPaymentHash.delete(promise._b16_hash); },   // the two lines the promise clock's reaper runs for a promise it takes out
+    newScid: () => generateJitScid(),
+    scarcity: () => scarcityMultPct(),
+  },
+});
+// 0.152.0 (S76 Thu 2026-12-10, BOLT 12 Step 3 — the wallet repo's docs/design/bolt12/step3-r3.md sections 3 and 4 and
+// step3-r5.md; the operator's words: "offline holds where the capital wasn't tied up beyond the payer's node", "at most
+// 3 days", "All of these items should be a part of a Console pane"): THE HOLD AT THE PAYER'S PROVIDER. The rules are
+// offer-hold.js's; these are the adapter's own parts they are made from, each one READ here: the block number, the
+// channel list (which channels are a wallet's), the interceptor's own write for a held payment, the offers link's
+// call to the helper. OFF unless OFFER_HOLD=1 is set in the .env (and the offers link is on). Each provider's own
+// settings: OFFER_HOLD_MAX_PER_WALLET (5), OFFER_HOLD_MAX_BLOCKS (432), OFFER_HOLD_FLOOR_BLOCKS (160). No fee.
+const { createOfferHold } = require('./offer-hold');
+const offerHold = createOfferHold({
+  on: () => process.env.OFFER_HOLD === '1' && offersLink.on(),
+  file: require('path').join(DATA_DIR, 'offer-hold.json'),
+  settings: { maxPerWallet: Number(process.env.OFFER_HOLD_MAX_PER_WALLET), maxBlocks: Number(process.env.OFFER_HOLD_MAX_BLOCKS), floorBlocks: Number(process.env.OFFER_HOLD_FLOOR_BLOCKS) },
+  height: async () => Number((await lndGetOk('/v1/getinfo')).block_height),
+  channelIdsOf: async (wallet) => {
+    const ids = new Set();
+    for (const c of ((await lndGetOk('/v1/channels')).channels || [])) {
+      if (String(c.remote_pubkey || '').toLowerCase() !== wallet) continue;
+      if (c.chan_id && c.chan_id !== '0') ids.add(String(c.chan_id));
+      if (Array.isArray(c.alias_scids)) for (const al of c.alias_scids) if (al && al !== '0') ids.add(String(al));
+    }
+    return ids;
+  },
+  write: (resp) => { const w = (htlcInterceptor && htlcInterceptor.getCounters && htlcInterceptor.getCounters()._lastWrite) || null; if (!w) throw new Error('the interceptor is not running'); return w(resp); },
+  tellHelper: (what, e) => offersLink.tellHold(what, e),
+  log: (m) => console.log(m),
+  emit: (name, data) => { try { SM.emit(name, data); } catch (_) {} },
+});
+if (offerHold.on()) {
+  lijoxRpc.register('lijox.offer_hold', (caller, params) => offerHold.rpc.hold(caller.pubkey, params));
+  lijoxRpc.register('lijox.offer_hold_cancel', (caller, params) => offerHold.rpc.cancel(caller.pubkey, params));
+  lijoxRpc.register('lijox.offer_hold_state', (caller, params) => offerHold.rpc.state(caller.pubkey, params));
+}
+if (offersLink.on()) {
+  lijoxRpc.register('lijox.offer_put', (caller, params) => offersLink.rpc.put(caller.pubkey, params));
+  lijoxRpc.register('lijox.offer_entries', (caller, params) => offersLink.rpc.entries(caller.pubkey, params));
+  lijoxRpc.register('lijox.offer_issued', (caller, params) => offersLink.rpc.issued(caller.pubkey, params));
+  lijoxRpc.register('lijox.offer_drop', (caller) => offersLink.rpc.drop(caller.pubkey));
+  lijoxRpc.register('lijox.offer_static', (caller, params) => offersLink.rpc.static(caller.pubkey, params));   // 0.152.0: a wallet's static invoice (BOLT 12 Step 3)
+  lijoxRpc.register('lijox.offer_invoice', (caller, params) => offersLink.rpc.invoice(caller.pubkey, params));
+}
+// (the end of the 0.150.0 registrations)
 // 0.142.0 (F5 — the plan's last step, built as a setting that is OFF until the operator turns it on): THE WEB FORM OF A
 // MOVED REQUEST CAN BE REFUSED. `movedWebForm` names the method a web request has inside the connection, or null. It
 // leaves out every route a wallet of ANOTHER provider asks here by design (a Push Key's status, note and cancel, a
@@ -2621,11 +2737,17 @@ async function routeReportHandle(body, res, ip) {
   const local = String(LOCAL_PUBKEY || '').toLowerCase();
   const nowS = Math.floor(Date.now() / 1000);
   const pairs = [];
-  const skipped = { not_on_route: 0, permanent: 0, own_link: 0, malformed: 0, capped: 0 };
+  const skipped = { not_on_route: 0, permanent: 0, own_link: 0, malformed: 0, capped: 0, unnamed: 0 };
   const caps = (routeReportCaps.get(pk) || []).filter((t) => Date.now() - t < 3600000);
   for (const e of failures) {
     const from = String((e && e.from) || '').toLowerCase(), to = String((e && e.to) || '').toLowerCase();
     const msat = Number((e && e.amount_msat) || 0); const code = String((e && e.code) || '').toLowerCase();
+    // 0.151.1 (DP 2026-12-09 22:52 "Go ahead and fix this"): a refusal for which the wallet's library NAMED NO CHANNEL
+    // — `from` and `to` both empty — is not a malformed entry. The library names none when a refusal comes back from
+    // inside a payee's hidden route (a BOLT 12 invoice), and when a refusal cannot be read. There is no pair of nodes
+    // to hand LND, so nothing is imported; it is counted under its own name. His find: 100,000 sats to a Phoenix
+    // offer, ten such refusals, shown on the Console as "malformed 10".
+    if (from === '' && to === '') { skipped.unnamed++; continue; }
     if (!/^[0-9a-f]{66}$/.test(from) || !/^[0-9a-f]{66}$/.test(to) || !(msat > 0)) { skipped.malformed++; continue; }
     if (code !== 'temporary') { skipped.permanent++; continue; }
     if (from === local) { skipped.own_link++; continue; }   // LND knows its own channels' balances
@@ -2644,7 +2766,7 @@ async function routeReportHandle(body, res, ip) {
     } catch (e) { lndNote = 'LND: ' + e.message; }
   }
   routeReports.imported += imported;
-  const line = `${pk.slice(0, 16)}… ${hash.slice(0, 12)}…: ${failures.length} refusal(s) reported, ${imported} imported` + (lndNote ? ` (${lndNote})` : '') + ` — skipped: not on a route of ours ${skipped.not_on_route}, permanent ${skipped.permanent}, own link ${skipped.own_link}, capped ${skipped.capped}, malformed ${skipped.malformed}`;
+  const line = `${pk.slice(0, 16)}… ${hash.slice(0, 12)}…: ${failures.length} refusal(s) reported, ${imported} imported` + (lndNote ? ` (${lndNote})` : '') + ` — skipped: not on a route of ours ${skipped.not_on_route}, permanent ${skipped.permanent}, own link ${skipped.own_link}, capped ${skipped.capped}, no channel named ${skipped.unnamed}, malformed ${skipped.malformed}`;
   console.log(`[ROUTE-REPORT] ${line} (from ${ip})`);
   routeReportNote(line);
   return jsonResponse(res, { ok: true, received: failures.length, imported, skipped, lnd: lndNote || null });
@@ -3472,6 +3594,9 @@ setTimeout(() => { jitFunding.boot().then(() => jitFunding.sweep(true)).catch((e
 // and it says so. wakePush answers { sent, why } on every way out; sendWakePush (every older caller) answers as it
 // always did — true when a push went out, nothing otherwise. The NWC module is handed wakePush, so its journal line
 // no longer says "woke" about a phone no push went to.
+// 0.150.2 (found on LiJ-Node-2, 2026-12-09): the push service's OWN answer to a refused send, for the journal — its
+// body as printable characters, 160 at most. The line said only the status (400), and the reason was in the body.
+function pushServiceSaid(e) { try { const b = String((e && e.body) || '').replace(/[^\x20-\x7e]+/g, ' ').trim().slice(0, 160); return b ? ' \u2014 the push service said: ' + b : ''; } catch (_) { return ''; } }
 async function sendWakePush(pubkeyHex, holdMsOverride, kind, extra, ttlSOverride) { const r = await wakePush(pubkeyHex, holdMsOverride, kind, extra, ttlSOverride); return r.sent ? true : undefined; }
 async function wakePush(pubkeyHex, holdMsOverride, kind, extra, ttlSOverride) {   // 0.86.0: `kind` — 'nwc' is a content-free "a request is waiting" · 0.121.0: `extra` rides in the payload (the lease warning's days), `ttlSOverride` keeps it at the push service longer
   const _wakeT0 = Date.now();   // 0.88.1: the hold's end is counted from here (the caller has just armed it)
@@ -3525,7 +3650,7 @@ async function wakePush(pubkeyHex, holdMsOverride, kind, extra, ttlSOverride) { 
     return { sent: true, why: 'sent' };   // 0.121.0: true to the older callers (sendWakePush)
   } catch (e) {
     const status = e && e.statusCode;
-    console.error(`[PUSH] wake send failed for ${key.slice(0,16)}…: ${e.message} (status=${status})`);
+    console.error(`[PUSH] wake send failed for ${key.slice(0,16)}…: ${e.message} (status=${status})${pushServiceSaid(e)}`);   // 0.150.2: with the push service's own answer
     if (status === 404 || status === 410) {
       delete pushSubs[key];
       persistPushSubs();
@@ -4085,6 +4210,17 @@ async function handleInterceptedHtlc(req) {
     console.error(`[LSPS2] SHORT: an HTLC arrived with ${htlcArrivedMsat(req)} msat and its onion asks ${htlcAskedMsat(req)} msat to be sent on (hash ${_shHash.slice(0, 16)}…) — failing back at the door, nothing opens`);
     try { SM.emit('hold_refused', { hash: _shHash, why: 'arrived short' }); } catch (_) {}
     return FAIL_TEMP;
+  }
+
+  // 0.152.0 (BOLT 12 Step 3): THE HOLD AT THE PAYER'S PROVIDER — ONE branch, entered ONLY for a payment whose hash a
+  // wallet of this provider has put on the hold list (lijox.offer_hold). `offerHold.has` is one look into a map: for
+  // every payment that is not on the list, nothing here runs and the handler goes on exactly as before. For a listed
+  // hash, offer-hold.js answers: undefined — not from the listing wallet's own channel, or already let go: go on as
+  // before; null — HELD (no answer to LND; `go`, a cancel or the 30-second look writes it later); or the answer to
+  // write. A failure inside it is written into the journal and the payment goes on as before.
+  if (offerHold.has((req.payment_hash && req.payment_hash.toString) ? req.payment_hash.toString('hex') : '')) {
+    try { const _oh = await offerHold.onHtlc(req); if (_oh !== undefined) return _oh; }
+    catch (eOh) { console.error(`[OFFER-HOLD] the hold's branch failed (${eOh && eOh.message}) — this payment goes on as any other`); }
   }
 
   try {
@@ -7099,6 +7235,14 @@ async function registerWithRegistry() {
     // (lijox-register:v7). Stated only while the path is up (the chain bridge carries it) — the same condition as the
     // `rpc` field on /health. WHICH methods it serves a wallet asks inside the connection (lijox.hello).
     if (chainBridge && lijoxRpc.capability && lijoxRpc.capability.lsps0 === true) body.rpc = ['lsps0'];
+    // 0.149.0 (S76, BOLT 12 Step 1): 'bolt12' beside it while this node's LND passes onion messages — a wallet on this
+    // provider can then pay offers (lijox.onion_peers, lijox.onion_connect). The word needs no new signed form: the
+    // list is one field of lijox-register:v7, and a registry takes any 1 to 4 words (lij-worker 0.24.0, cleanRpc).
+    // LND not answering the read = the word is left out this time.
+    if (body.rpc && await onionPeers.takes().catch(() => false)) body.rpc.push('bolt12');
+    // 0.150.0 (S76, BOLT 12 Step 2a): 'offers' beside them while the operator has the offers helper on and it answers —
+    // a wallet on this provider can then be paid by an offer while it is closed. The same one field of lijox-register:v7.
+    if (body.rpc && await offersLink.running().catch(() => false)) body.rpc.push('offers');
     const signWith = async (canonical) => {
       const signed = await lndPost('/v1/signmessage', {
         msg: Buffer.from(canonical, 'utf8').toString('base64'),
@@ -7145,6 +7289,7 @@ async function registerWithRegistry() {
       else { door.last_error = (result && (result.error || JSON.stringify(result))) || 'unknown'; errors.push(reg + ': ' + door.last_error); }
     }
     if (errors.length < CONFIG.registries.length) registryStatus.last_ok = Date.now();
+    if (errors.length < CONFIG.registries.length) offersLink.said(Array.isArray(body.rpc) && body.rpc.indexOf('offers') >= 0);   // 0.150.1: a registry took this record — what it says of the offers helper is noted (offers-link.js follow registers again when it is no longer so)
     registryStatus.last_error = errors.join(' · ');
   } catch (e) {
     console.error('[Registry] Registration failed:', e.message);
@@ -7549,6 +7694,7 @@ async function consoleSnapshot() {
     registry_records: (() => { const out = {}; try { for (const [pk, inner] of registryChannelStore.byPubkey) out[pk] = Array.from(inner.values()).map((r) => ({ channel_id: r.channel_id, funding: r.funding_txid + ':' + r.funding_vout, value_sat: r.channel_value_sat, close_height: r.close_height || null })); } catch (_) {} return out; })(),
     registry: { url: CONFIG.registry || '', urls: CONFIG.registries, doors: registryStatus.doors, last_ok: registryStatus.last_ok, last_error: registryStatus.last_error, next_ms: registryStatus.next_ms, every_h: registryStatus.every_h, https_url: CONFIG.public.https_url, wss_url: CONFIG.public.wss_url, filter: Object.assign({}, filterStatus), routes: routesStatus.routes, routes_notes: routesStatus.notes },   // 0.87.0: the filter server as last checked · 0.108.0: the routes as registered
     backups, loops, watchdog: !!process.env.NOTIFY_SOCKET,
+    offer_hold: await (async () => { try { return Object.assign(await offerHold.pane(), { helper: offersLink.helperAsync() }); } catch (_) { return null; } })(),   // 0.152.0: the hold at the payer's provider — its settings, what is held, what ended (information only)
     sent_watch: (() => { try { return sentWatch.report(); } catch (_) { return null; } })(),   // 0.133.0: HTLCs near the block at which a channel goes on-chain; sent payments settled or failed here for offline wallets
     jit_now: jitNowMemory(),   // 0.111.0: the live promises, aggregating sets and held payments (was the public /health/jit)
     deliver_opening: [...deliverOpening.entries()].map(([pk, o]) => ({ wallet: pk.slice(0, 16), size_sats: o.sizeSats, tag: o.tag, age_s: Math.round((Date.now() - o.at) / 1000), after_deadline: !!o.deadline })),   // 0.117.0 (F21)
@@ -8574,6 +8720,9 @@ const handleHttp = async (req, res) => {   // 0.113.1 (F18): the handler is a na
                                            connected: (rawCounters.connected !== undefined ? rawCounters.connected : null) },
         kit_holder:      kitHolder.capability,   // 0.79.0: LIJOX Black Start BS1 — this box keeps sealed escape kits
         tower:           towerCapability(),   // 0.128.0: LIJOX watch duty W1 — this box keeps wallets' encrypted penalty transactions and watches the chain for them (offered only while it is watching)
+        bolt12:          onionPeers.status(),    // 0.149.0: numbers only — the connections asked for and made for wallets paying offers (onion-peers.js)
+        offers:          offersLink.status(),    // 0.150.0: numbers only — whether the offers helper is on and seen, and the calls passed to it (offers-link.js)
+        offer_hold:      offerHold.status(),     // 0.152.0: numbers only — payments held for a closed payee at this provider (offer-hold.js)
         rpc:             chainBridge ? lijoxRpc.capability : null,   // 0.137.0: { lsps0: true } — this provider takes requests inside the Lightning connection (LSPS0, message 37913); what it serves there it says inside the connection (lijox.hello). null without the chain bridge: no message stream
         state_pass:      stateMarks.capability,    // 0.136.0: this box keeps a wallet's high marks and gives the pass for its tunnel (required: whether a wallet without a pass is refused)
         peer_storage:    peerStorage.capability,   // 0.126.0: this box holds a wallet's channel state file (BOLT #1110's file over HTTPS; max_bytes 65531)
@@ -8581,6 +8730,7 @@ const handleHttp = async (req, res) => {   // 0.113.1 (F18): the handler is a na
         push_key:        Object.assign({}, pushRail.capability, pushRail.summary()),   // 0.82.0: this box locks and delivers Push Keys
         subs:            subs.capability(),       // 0.134.0: LIJOX Subscriptions for sellers — { url } of this provider's sidecar, or null
         wake_schedule:   subs.wakeCapability(),   // 0.134.0: POST /v1/wake/schedule — a wallet's reminder times (times only)
+        wake_push:       PUSH_ENABLED ? { enabled: true, key: VAPID_PUBLIC_KEY } : { enabled: false },   // 0.150.2: this provider's OWN public key for wake notifications — a wallet subscribes with it; a subscription made for another key is refused by the push service when this box sends
         one_use:         subs.oneUse(),           // 0.134.0: one-use addresses — { host } when this provider has set LNURLP_ONE_USE_HOST, or null
         zaps:            zaps.capability(),   // 0.131.0: NIP-57 · 0.132.0: { enabled, choice: 'wallet' } — whether this provider OFFERS zaps; which addresses take them is each wallet's choice
         lnurl_fetch:     { enabled: true },   // 0.119.3 (S66, item 2): POST /v1/lnurl/fetch — the provider fetches a payee's pay terms or invoice for a phone the payee refused
@@ -8745,6 +8895,43 @@ const handleHttp = async (req, res) => {   // 0.113.1 (F18): the handler is a na
     return handleOpenIntent(req, res, path, method,
       viaConn ? 'peer:' + viaConn : String(req.headers['cf-connecting-ip'] || (req.socket && req.socket.remoteAddress) || '?'), viaConn);   // 0.141.0 (F3b): a request inside the connection is limited per wallet, not all of them as one address
   }
+
+  // 0.150.0: the two answers for the offers helper — for a program on this box only, behind the shared secret. A request
+  // that came through a tunnel or a proxy carries a forwarding header and is not the helper's. Off = not found here.
+  if (offersLink.on() && (path === '/offers/facts' || path === '/offers/connect' || path === '/offers/jit' || path === '/offers/wake' || path === '/offers/hold_go')) {
+    if (req.headers['x-forwarded-for'] || req.headers['cf-connecting-ip'] || req.headers['forwarded'] || !offersLink.secretOk(req.headers['x-offers-secret'])) {
+      return jsonResponse(res, { ok: false, error: 'auth' }, 401);
+    }
+    try {
+      if (method === 'GET' && path === '/offers/facts') {
+        const q = new URL(req.url, 'http://127.0.0.1').searchParams;
+        return jsonResponse(res, await offersLink.facts(q.get('wallet'), q.get('amount_msat')));
+      }
+      if (method === 'POST' && path === '/offers/connect') {
+        // the bounded connect of 0.149.0, counted against the wallet whose offer is being answered
+        const b = await readBody(req, 4096);
+        const r = await onionPeers.connect(String((b && b.wallet) || '').toLowerCase(), { node: String((b && b.node) || '') });
+        return jsonResponse(res, (r && r.body) || { ok: false, error: 'no answer' }, (r && Number.isInteger(r.status)) ? r.status : 500);
+      }
+      if (method === 'POST' && path === '/offers/jit') {
+        // 0.151.0: a promise of a new channel for one payment on a wallet's code (offers-link.js `jit`). A refusal is
+        // an answer the helper reads, not an error of the call: 200 either way.
+        return jsonResponse(res, await offersLink.jit(await readBody(req, 4096)));
+      }
+      if (method === 'POST' && path === '/offers/wake') {
+        // 0.152.0: the push "a payment is waiting" for a closed wallet (offers-link.js `wake`); 200 either way
+        return jsonResponse(res, await offersLink.wake(await readBody(req, 1024)));
+      }
+      if (method === 'POST' && path === '/offers/hold_go') {
+        // 0.152.0: "send it now" came back for a payment held here (or the payee's channel at this provider is
+        // active): the held payment is let go (offer-hold.js `go`); 200 either way — the helper reads the answer
+        const b = await readBody(req, 1024);
+        return jsonResponse(res, offerHold.go(String((b && b.payment_hash) || ''), String((b && b.how) || '').slice(0, 80)));
+      }
+    } catch (e) { return jsonResponse(res, { ok: false, error: String((e && e.message) || e).slice(0, 160) }, 400); }
+    return jsonResponse(res, { ok: false, error: 'not found' }, 404);
+  }
+  // (the end of 0.150.0's two answers)
 
   // ── TAPEDROP (v0.36.0) — mobile flight-recorder evidence pipe.
   if (method === 'POST' && path === '/tapedrop') {
@@ -10450,6 +10637,9 @@ async function main() {
   if (CONFIG.registry && registryStatus.every_h > 0) {
     registryTimer = setInterval(() => { registerWithRegistry().catch(() => {}); stampLoop('registry', registryStatus.every_h * 3600 * 1000); }, registryStatus.every_h * 3600 * 1000);
   }
+  if (CONFIG.registry) offersLink.follow(() => registerWithRegistry());   // 0.150.1: the registry's word 'offers' follows the offers helper within a minute — nothing runs unless OFFERS_ON=1
+  if (offersLink.on()) { const _oht = setInterval(() => { offerHold.tick().catch(() => {}); }, 30000); if (_oht && typeof _oht.unref === 'function') _oht.unref(); }   // 0.152.0: a hold that has run out is sent back; a listing no payment came for is dropped (runs for a list left from before a switch-off too)
+  if (offersLink.on()) { const _ojt = setInterval(() => { try { offersLink.jitSweep(); } catch (_) {} }, 60000); if (_ojt && typeof _ojt.unref === 'function') _ojt.unref(); }   // 0.151.0: a new-channel promise made for a code that no payment came for is taken out a little after its invoice has run out
 
   // v0.21: LEASE startup — dormant unless LEASE_ENABLE=true. State loads
   // either way so /lease/status can answer; the cycle timer runs only

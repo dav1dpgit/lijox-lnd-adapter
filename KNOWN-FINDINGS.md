@@ -1310,3 +1310,124 @@ because a list the source refused would leave a restarted adapter with no rates 
 lij-adapter.js — are written again; that comment is the only difference in lij-adapter.js, and nothing the adapter
 does is changed. docs/umbrel-operator-guide.md is its third release (the Lightning app's own LND 0.21.8 as the
 starting point, the direct way in first, the key by ops/rebake.py, a service file for an Umbrel).
+
+**0.148.0.** Two repairs out of a review of every public key the wallet and the adapter put on view (the wallet
+repo's docs/design/public-keys/, findings 4 and 8). Neither answers a known attack; both make a public key that is
+on view worth less to whoever could one day work out its private key. (1) A TAKE-BACK KEY FOR EACH LOCK
+(onchain-pay.js). Until 0.147.3 one key, made from ONCHAIN_PAY_TAKEBACK_SEED, took back every lock of Lightning
+paying on-chain; its public key is in every lock's script and is on the chain from the first lock that is spent,
+so the one private key would have reached every lock still open. Now each quote's key is
+HMAC-SHA256(the seed, "lij-onchain-pay-takeback-v2" || the payment's hash). The record keeps its L under the
+record's own HMAC as before; at a take-back the key is made again from the hash and must give the record's L, else
+the take-back is refused and said in the journal ("key mismatch"). A lock quoted before 0.148.0 carries the old L
+and is taken back with the old key. The wallet takes L from each quote and compares it with nothing, so no wallet
+changes. The Console's Float pane says "a key for each lock". No setting, no new secret: the same seed.
+GOING BACK: an adapter below 0.148.0 cannot take back a lock that 0.148.0 quoted (it would sign with the old key and
+Bitcoin Core would refuse the transaction — nothing is lost, and 0.148.0 takes it back when it runs again); do not
+go below 0.148.0 while the Float pane lists an open payment quoted by it. (2) THE WRITE WORD OF A BLACK START KIT
+(kits.js). A holder took any kit with a good signature and kept the highest sequence number, so a kit of rubbish
+signed with the identity's key and the highest number there is would push the true kit out for good. A wallet now
+sends a write word made by a hash from its 12 words for this holder alone; the holder keeps its hash from the
+first newest put that carries one and from then on refuses (403 WRITE_WORD) every put without it. What it does not
+cover: a holder that never held the wallet's kit takes the first word it is given (the wallet's own put is refused
+there and it is told); public relays cannot be given such a rule; a record with no word kept is as before, until
+the wallet's first put with a word. Reading a kit is not changed. lij-adapter.js is not changed by this release.
+
+**0.149.0.** The provider's part of a wallet paying a BOLT 12 offer (the wallet repo's
+docs/design/bolt12/step1-r2.md, section 9). TWO METHODS inside the Lightning connection: `lijox.onion_peers` and
+`lijox.onion_connect` (`onion-peers.js`, 30 checks in `onion-peers.test.js`). WHAT A WALLET IS TOLD: only public
+nodes — a node with a public channel here, or a node a wallet asked for by key that is in LND's public graph. A
+wallet is never listed, and a request to connect to a key that is not in the public graph gets the same answer
+whether or not that key is connected, so one wallet cannot learn of another. WHAT THIS BOX DOES FOR A WALLET: one
+outbound connection to an announced address (two addresses tried at most, an onion address never). THE BOUNDS: a
+caller with a channel here; 6 in ten minutes for one caller, 30 for the box; at most 24 such connections open at
+once. NOT CLOSED BY THE ADAPTER: its LND key has ConnectPeer and no DisconnectPeer (`bake-permissions.json`), and
+no key is baked again for this release; a connection made this way stays until the other node or LND ends it, and
+is forgotten by the adapter when it restarts (it then no longer counts against the 24, and the node is listed again
+only after a wallet asks for it). THE REGISTRY: the record's `rpc` list carries `bolt12` beside `lsps0` while LND's
+own feature list has onion messages (bit 38 or 39); the signed form is unchanged (lijox-register:v7, the list is one
+field of it) and a registry needs no change (lij-worker 0.24.0 takes any 1 to 4 words). An LND that does not pass
+onion messages: the word is left out and `lijox.onion_peers` answers `takes: false`. GOING BACK to 0.148.0: the two
+methods and the word go; a wallet then pays only offers whose first node its provider is already connected to.
+
+**0.150.0.** The link to the offers helper (the wallet repo's docs/design/bolt12/step2a-r2.md, section 5): a wallet
+is paid by a BOLT 12 offer while it is closed. OFF UNLESS THE OPERATOR SETS `OFFERS_ON=1` — off, the five methods
+are not registered, the two paths are not found, and the registry record has no `offers`. FIVE METHODS inside the
+Lightning connection (`offers-link.js`, 25 checks in `offers-link.test.js`), each passed to the helper's port on
+this box under the CALLER's key — a wallet cannot name another wallet; 60 calls per wallet in ten minutes. TWO
+ANSWERS FOR THE HELPER, behind a shared secret of 64 hex letters read from a file, refused when the request carries
+a forwarding header (it came through a tunnel): the facts (this node's key, the block number, room — the most this
+node can send over ONE of its channels with that wallet, its balance there less its reserve) and the connect (the
+bounded connect of 0.149.0, counted against the wallet whose offer is answered). WHAT THE HELPER HOLDS, AND THIS
+ADAPTER NEVER SEES IN ITS OWN FILES: each offer's private signing key — a provider that runs the helper can sign an
+invoice on a hash of its own for that offer and keep that payment; the same kind of trust as a Lightning address.
+It cannot take a payment made on the wallet's hash. NOT TOUCHED: the hold, the wake, the release, JIT; no invoice
+is made at LND and no key is baked again for the adapter (the helper has its own macaroon of two rights).
+LIMITS KNOWN AT RELEASE: a payer whose own node is this LND cannot be answered by an onion message (LND never
+passes one back to the peer it came from) — that payer asks inside its connection (`lijox.offer_invoice`); no JIT
+for an offer payment yet (a wallet without room gets a refusal in words).
+
+**0.150.1.** The registry's word follows the offers helper (the wallet repo's docs/design/bolt12/step2a-r3.md,
+section 6). FOUND on LiJ-Node-2, 2026-12-09: the adapter registered at 07:25:45 UTC, its helper started at 07:26:27
+UTC, and the registry did not say `offers` — 0.150.0 looked at the helper only when it registered, every
+`LIJOX_REGISTER_EVERY_HOURS` (6). The same gap ran the other way: a helper that stopped stayed named for up to 6
+hours. REPAIR: offers-link.js `follow` looks at the helper once a minute (a fresh look) and the adapter registers
+again when the answer is no longer what the last registration a registry took said (`said`). Also passed on to the
+helper, for 0.1.2 of it: `replace` on `lijox.offer_entries`, a payment `hash` on `lijox.offer_issued`.
+LIMIT KNOWN AT RELEASE: while a registration is refused by every registry, the adapter tries again each minute for as
+long as the helper's state differs from the last record a registry took.
+
+**0.150.2.** A provider says its own public key for wake notifications. FOUND on LiJ-Node-2, 2026-12-09, in a test
+of a payment to a closed wallet: the box held the payment, tried to wake the wallet, and its journal said `[PUSH] wake
+send failed … Received unexpected response code (status=400)` — at every try. THE CAUSE: a browser's notification
+subscription is made for one public key (the page's `applicationServerKey`), and only the holder of that key's private
+half can send to it. The wallet's page carried ONE key, the first node's, for every provider; this box has its own
+key pair, as every provider should. So no wallet on any provider but the first node was ever woken. REPAIR, the
+provider's part: `/health` → `wake_push: { enabled, key }` (the box's own `VAPID_PUBLIC_KEY`; `{ enabled: false }`
+without keys); the wallet's page (v1237) subscribes with it and hands the subscription over at every start. AND: the
+journal line of a refused send carries the push service's own answer, 160 printable characters at most
+(`pushServiceSaid`) — the line named the status alone, and the reason was in the body.
+LIMITS KNOWN AT RELEASE: a subscription a wallet made for another key stays in this box's file until the wallet hands
+a new one over (the push service's 400 is not taken as "dead": only 404 and 410 are); a wallet page before v1237 on
+this box is not woken.
+
+
+**0.151.0.** A payment on a wallet's offer may open a new channel (BOLT 12 Step 2b). The helper asks for a promise
+when the wallet has no room for the amount asked (`/offers/jit`); the promise is the adapter's own kind, so the hold
+for a closed wallet, the wait for all shards, the open, the adapter's own payment and the settle are unchanged code.
+WHAT THE OPERATOR SHOULD KNOW: (1) the opening fee comes OUT of what the payer sends. A single use new-channel
+invoice asks the payer for the amount plus the fee plus 400 sats for the wallet's side of the new channel's reserve; a
+payer of an offer pays the invoice's amount and nothing on top, so the wallet receives the amount less the fee, and
+the reserve is held from that. (2) An ask for an invoice is free, and every such ask with no room makes a promise.
+A wallet has at most 5 of these at once and none of its other promises is dropped for one, so five asks that are
+never paid stop new-channel payments on that wallet's offers until their invoices have run out (ten minutes) — they
+stop nothing else. (3) The promise lives in memory, as every promise does: a restart of the adapter between an ask
+and its payment fails that payment back ("F4"). (4) The room the helper is told is now the adapter's own room
+function's figure. 0.150.x told it balance less reserve, so an amount within about a thousand sats of that got an
+invoice LND then could not pay on; read in the code, not seen on a box.
+LIMITS KNOWN AT RELEASE: the wallet's own asks (its single use new-channel invoices) can still drop one of these
+promises when that wallet is at its cap of live promises (`LSPS2_MAX_LIVE_PROMISES_PER_WALLET`, 10) — the promise
+clock's own rule, not changed here; the hash of an entry is not put in the store of invoice secrets by hash (asks
+are free and that store is bounded: it stays the wallets' own).
+
+**0.152.0.** Async payments (BOLT 12 Step 3): a wallet's static invoice is passed to the helper, a closed wallet is
+woken by one push when a payment waits for it, and — with `OFFER_HOLD=1` — a wallet's payment for a closed payee is
+held HERE, at the payer's provider, until the payee's side says "send it now" (`offer-hold.js`).
+WHAT THE OPERATOR SHOULD KNOW: (1) the interceptor asks one question more for every payment: is its hash on the hold
+list (one look into a map). A hash that is not listed changes nothing; for a listed hash the hold's branch is entered
+only when the payment comes in from a channel of the wallet that listed it. (2) A held payment is an HTLC from the
+wallet that LND has locked in and not yet forwarded. It ties up the WALLET's sats in its channel with this node and
+nothing of this node's. It is sent back when the wallet cancels, when the hold's blocks are used up (432 unless set),
+or when the payment itself has only `OFFER_HOLD_FLOOR_BLOCKS` (160) blocks left — LND's own rule for a held payment
+near its end comes later than that. (3) The list is kept in `offer-hold.json` beside the adapter's other state, so a
+restart keeps it; LND offers a held payment to the interceptor again and it stays held. A payment the helper cannot
+tell the payee's side of (the helper is down, its async messages are off, no route could be sent on) is sent back
+at once: it is not held for days with nobody knowing. (4) One wallet has at most 5
+payments held or listed at once (its own setting here); the sixth ask is refused and nothing is sent. (5) No fee is
+taken for holding. (6) Needs LND (Terminus) build 2 on this box (fields 72 and 74 handed to subscribers); on LND
+0.21.8 as released the two messages never reach the helper, so leave `OFFER_HOLD` and `OFFERS_ASYNC` unset there.
+LIMITS KNOWN AT RELEASE: the hold's branch was tested against stand-ins and in the adapter's own tests; at release it
+had not yet held a payment on a box. A payer and a payee at this same provider send no message at all — the helper
+notes the held payment for the payee and lets it go when the payee's channel is active. "Send it now" is believed by
+the path key it arrives with (only the route this box's helper made for that payment arrives with it); the messages
+carry no signature of their own, as the async payments rule has none.

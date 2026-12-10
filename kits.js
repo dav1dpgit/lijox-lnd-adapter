@@ -127,6 +127,22 @@ function createKitHolder(opts) {
     const v = verifyPut(body, maxBytes);
     if (!v.ok) return { status: v.code === 'TOO_LARGE' ? 413 : 400, body: { ok: false, code: v.code } };
     const cur = read(v.npub);
+    // 0.148.0 (S76 Mon 2026-12-07, DP "Go on repairs as recommended (1, 3, 4 and 8)" — the public key review, finding
+    // 8; wallet repo docs/design/black-start/kit-write-word-r1.md): THE WRITE WORD. A wallet (engine v404, with its
+    // page) sends beside the signature a word made by a hash from its 12 words for THIS holder alone (`ww`, 32 bytes
+    // hex). The first put that is taken as the newest sets it: the holder keeps sha256 of it (`wh`). From then on a
+    // put is taken only with that word as well as a good signature. So whoever could sign with the identity's key
+    // without holding the 12 words cannot push the true kit out here. A record with no word kept is as before
+    // (a wallet on an older build). A put that is not taken as the newest never sets a word.
+    const ww = typeof body.ww === 'string' ? body.ww.toLowerCase() : '';
+    const wwHash = /^[0-9a-f]{64}$/.test(ww) ? sha256(Buffer.from(ww, 'hex')).toString('hex') : null;
+    if (cur && typeof cur.wh === 'string' && cur.wh) {
+      if (!wwHash || wwHash !== cur.wh) {
+        log('[Kits] ' + v.npub.slice(0, 16) + '… seq ' + v.seq + ' REFUSED: a good signature without this wallet\'s write word');
+        return { status: 403, body: { ok: false, code: 'WRITE_WORD' } };
+      }
+    }
+    const wh = (cur && typeof cur.wh === 'string' && cur.wh) ? cur.wh : wwHash;
     const w = writerOf(body);
     const write = (rec) => {
       const tmp = file(v.npub) + '.tmp';
@@ -146,8 +162,9 @@ function createKitHolder(opts) {
     const curW = cur ? String(cur.w || '') : null;
     const others = cur ? mergeOthers(cur.others, curW !== w ? { seq: cur.seq, at: cur.at, w: curW, kit: cur.kit } : null, w) : [];
     const rec = { seq: v.seq, at: Date.now(), pubkey: v.pubkey, kit: JSON.parse(v.canon), w, others };
+    if (wh) rec.wh = wh;   // 0.148.0
     if (!write(rec)) return { status: 500, body: { ok: false, code: 'WRITE_FAILED' } };
-    log('[Kits] ' + v.npub.slice(0, 16) + '… seq ' + v.seq + ' (' + v.canon.length + ' B)' + (cur ? ' replaces ' + cur.seq : ' new') + (others.length ? ' · ' + others.length + ' other writer(s) kept' : ''));
+    log('[Kits] ' + v.npub.slice(0, 16) + '… seq ' + v.seq + ' (' + v.canon.length + ' B)' + (cur ? ' replaces ' + cur.seq : ' new') + ((wh && !(cur && cur.wh)) ? ' · write word set' : '') + (others.length ? ' · ' + others.length + ' other writer(s) kept' : ''));
     return { status: 200, body: { ok: true, seq: v.seq } };
   }
   function get(npub) {

@@ -44,7 +44,11 @@ const world = () => {
 // ── B. THE DOOR of the interceptor's handler ──
 {
   const HANDLER = lift(/async function handleInterceptedHtlc\(req\) \{[\s\S]*?\n\}\n/, 'handleInterceptedHtlc');
-  const mk = (w) => new Function('SM', 'console', 'jitInflight', RULE + '\n' + HANDLER + '\n; return handleInterceptedHtlc;')(w.SM, w.console, { get: () => { w.reached.push('past the door'); throw new Error('stop here'); } });
+  // 0.152.0: the handler now asks offerHold.has for every payment (the hold at the payer's provider, offer-hold.js);
+  // `w.hold`, when a test sets it, stands in for a listed hash; unset, no hash is listed — as on every box with
+  // OFFER_HOLD unset
+  const mk = (w) => new Function('SM', 'console', 'jitInflight', 'offerHold', RULE + '\n' + HANDLER + '\n; return handleInterceptedHtlc;')(w.SM, w.console, { get: () => { w.reached.push('past the door'); throw new Error('stop here'); } },
+    { has: (h) => { w.asked = (w.asked || []).concat([h]); return !!w.hold; }, onHtlc: async (req) => w.hold(req) });
   let w = world();
   const hash = Buffer.from('ab'.repeat(32), 'hex');
   mk(w)({ incoming_circuit_key: ck(1), payment_hash: hash, incoming_amount_msat: sat(1000), outgoing_amount_msat: sat(1000000), outgoing_requested_chan_id: '123' }).then((r) => {
@@ -55,6 +59,23 @@ const world = () => {
     return mk(w)({ incoming_circuit_key: ck(2), payment_hash: hash, incoming_amount_msat: sat(1000000), outgoing_amount_msat: sat(1000000), outgoing_requested_chan_id: '123' });
   }).then((r) => {
     check(w.reached.length === 1 && !(r && r.action === 'FAIL' && w.emits.some((e) => e[0] === 'hold_refused')), 'B4 an HTLC that arrived whole goes past the door');
+    check(w.asked.length === 1 && w.asked[0] === 'ab'.repeat(32), '0.152.0 B5 the hold list is asked once, with the payment\'s hash; not listed — the handler goes on as before');
+    w = world(); w.hold = () => null;
+    return mk(w)({ incoming_circuit_key: ck(3), payment_hash: hash, incoming_amount_msat: sat(1000000), outgoing_amount_msat: sat(1000000), outgoing_requested_chan_id: '123' });
+  }).then((r) => {
+    check(r === null && w.reached.length === 0, '0.152.0 B6 a listed hash that the hold takes: HELD (no answer), and no other path of the handler is entered');
+    w = world(); w.hold = () => undefined;
+    return mk(w)({ incoming_circuit_key: ck(4), payment_hash: hash, incoming_amount_msat: sat(1000000), outgoing_amount_msat: sat(1000000), outgoing_requested_chan_id: '123' });
+  }).then(() => {
+    check(w.reached.length === 1, '0.152.0 B7 a listed hash that is not the hold\'s payment (another channel): the handler goes on as before');
+    w = world(); w.hold = () => { throw new Error('boom'); };
+    return mk(w)({ incoming_circuit_key: ck(5), payment_hash: hash, incoming_amount_msat: sat(1000000), outgoing_amount_msat: sat(1000000), outgoing_requested_chan_id: '123' });
+  }).then(() => {
+    check(w.reached.length === 1 && w.logs.some((l) => /the hold's branch failed \(boom\) — this payment goes on as any other/.test(l)), '0.152.0 B8 the hold\'s branch fails: said in the journal, and the payment goes on as before');
+    w = world(); w.hold = () => null;
+    return mk(w)({ incoming_circuit_key: ck(6), payment_hash: hash, incoming_amount_msat: sat(1000), outgoing_amount_msat: sat(1000000), outgoing_requested_chan_id: '123' });
+  }).then((r) => {
+    check(r && r.action === 'FAIL' && !(w.asked || []).length, '0.152.0 B9 the door stands before the hold: a short arrival is failed back and the hold list is not asked');
   }).catch((e) => { fails++; console.log('FAIL · B threw: ' + e.message); }).then(partC);
 }
 

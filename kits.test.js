@@ -43,6 +43,37 @@ function mk(seq, ct) {
   const kit = { v: 1, alg: 'A256GCM', kdf: 'hkdf-sha256:lijox-black-start:escape-kit-v1', npub, seq, nonce: '00'.repeat(12), ct: ct || 'ab'.repeat(40) };
   const b = { pubkey: pub33.toString('hex'), seq, kit, sig: '' }; b.sig = sign(b); return b;
 }
+// ── 0.148.0: the write word ──
+{
+  const d2 = fs.mkdtempSync(require('path').join(os.tmpdir(), 'kits-ww-'));
+  const logs2 = []; const H2 = createKitHolder({ dataDir: d2, maxRecords: 10, log: (m) => logs2.push(m) });
+  const word = crypto.createHash('sha256').update('the write word for this holder').digest('hex');
+  const other = crypto.createHash('sha256').update('another word').digest('hex');
+  const withW = (b, ww) => Object.assign({}, b, ww === undefined ? {} : { ww });
+  const onDisk = () => JSON.parse(fs.readFileSync(require('path').join(d2, 'kits', npub + '.json'), 'utf8'));
+  let q = H2.put(mk(100), '3.3.3.3');
+  t('ww: a put with no word is taken as before, and no word is kept', q.status === 200 && onDisk().wh === undefined);
+  q = H2.put(withW(mk(90), word), '3.3.3.3');
+  t('ww: a put that is not the newest never sets a word', q.status === 409 && onDisk().wh === undefined && onDisk().seq === 100);
+  q = H2.put(withW(mk(101), word), '3.3.3.3');
+  t('ww: the first newest put that carries a word sets it — the holder keeps its hash, not the word', q.status === 200 && onDisk().wh === crypto.createHash('sha256').update(Buffer.from(word, 'hex')).digest('hex') && !JSON.stringify(onDisk()).includes(word) && logs2.some((m) => /write word set/.test(m)));
+  q = H2.put(mk(102), '3.3.3.3');
+  t('ww: a GOOD signature with no word is now refused (403 WRITE_WORD) and the kit held stands', q.status === 403 && q.body.code === 'WRITE_WORD' && onDisk().seq === 101, JSON.stringify(q));
+  q = H2.put(withW(mk(9007199254740991), other), '3.3.3.3');
+  t('ww: a good signature with another word and the highest number there is: refused, the kit held stands', q.status === 403 && onDisk().seq === 101);
+  q = H2.put(withW(mk(102), 'zz'), '3.3.3.3');
+  t('ww: a word that is not 32 bytes of hex is no word', q.status === 403);
+  q = H2.put(withW(mk(102), word.toUpperCase()), '3.3.3.3');
+  t('ww: the right word (any case) with a good signature is taken, and the word stays', q.status === 200 && onDisk().seq === 102 && typeof onDisk().wh === 'string');
+  q = H2.put(withW(mk(102), word), '3.3.3.3');
+  t('ww: the same number again is still STALE', q.status === 409 && q.body.code === 'STALE');
+  q = H2.get(npub);
+  t('ww: a reader is given the kit and never the word\'s hash', q.status === 200 && q.body.seq === 102 && !('wh' in q.body) && !JSON.stringify(q.body).includes(onDisk().wh));
+  const bad = withW(mk(103), word); bad.sig = bad.sig.replace(/^../, bad.sig.startsWith('00') ? '11' : '00');
+  q = H2.put(bad, '3.3.3.3');
+  t('ww: the right word with a bad signature is refused — both are needed', q.status === 400 && q.body.code === 'BAD_SIG' && onDisk().seq === 102);
+}
+
 r = H.put(mk(10), '2.2.2.2');
 t('a Node-signed body (a second implementation of the standard) is accepted', r.status === 200, JSON.stringify(r));
 r = H.put(mk(11), '2.2.2.2');

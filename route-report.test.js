@@ -108,6 +108,11 @@ const failures = [
   const bad = [{ from: 'zz', to: BABYLON, scid: '3', amount_msat: '1', code: 'temporary' }, { from: COINGATE, to: BABYLON, scid: '3', amount_msat: '0', code: 'temporary' }];
   r = await call(Object.assign({ client_pubkey: pub, payment_hash: hash, failures: bad }, proof(routeReportRecordId(hash, bad))));
   t('r2 malformed entries are skipped, not imported', r.status === 200 && r.data.imported === 0 && r.data.skipped.malformed === 2);
+  // 0.151.1: a refusal for which the wallet's library named no channel (from and to empty, as the wallet sends it) is
+  // counted under its own name — not as malformed — and never reaches LND
+  const none = [{ attempt: 1, from: '', to: '', scid: '0', amount_msat: '0', code: 'temporary' }, { attempt: 2, from: '', to: '', scid: '0', amount_msat: '0', code: 'temporary' }, { from: 'zz', to: '', scid: '0', amount_msat: '0', code: 'temporary' }];
+  r = await call(Object.assign({ client_pubkey: pub, payment_hash: hash, failures: none }, proof(routeReportRecordId(hash, none))));
+  t('r2 refusals with no channel named: counted as that, not as malformed, nothing imported', r.status === 200 && r.data.imported === 0 && r.data.skipped.unnamed === 2 && r.data.skipped.malformed === 1, JSON.stringify(r.data));
   // the fields
   r = await call({ client_pubkey: pub, payment_hash: 'nothex', failures: [] });
   t('r2 a bad hash: 400', r.status === 400);

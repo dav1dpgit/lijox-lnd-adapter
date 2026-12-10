@@ -1,6 +1,6 @@
 # LIJOX Adapter
 
-**Status: 0.147.3 (2026-12-03). Runs live on the author's two LND nodes and, since 2026-11-19, on an independent operator's Start9 node. No third-party audit.** Every release is an annotated git tag with each file's sha256 in `RELEASES.md`; the author's two nodes deploy a tag's files and compare their hashes to that table. `KNOWN-FINDINGS.md` records defects found in the field, with dates. `MACAROON.md` is the least-privilege LND macaroon recipe the adapter needs. This repository starts from a clean first commit; the private development history is not published.
+**Status: 0.152.0 (2026-12-10). Runs live on the author's two LND nodes and, since 2026-11-19, on an independent operator's Start9 node. No third-party audit.** Every release is an annotated git tag with each file's sha256 in `RELEASES.md`; the author's two nodes deploy a tag's files and compare their hashes to that table. `KNOWN-FINDINGS.md` records defects found in the field, with dates. `MACAROON.md` is the least-privilege LND macaroon recipe the adapter needs. This repository starts from a clean first commit; the private development history is not published.
 
 The standard the adapter implements is at [dav1dpgit/LIJOX](https://github.com/dav1dpgit/LIJOX); the wallet at [dav1dpgit/lightninginajar](https://github.com/dav1dpgit/lightninginajar).
 
@@ -64,7 +64,7 @@ WHAT YOU NEED BEFORE STARTING
 1. GET THE CODE — pinned to a release, verified
        git clone https://github.com/dav1dpgit/lijox-lnd-adapter && cd lijox-lnd-adapter
        git fetch --tags
-       git checkout v0.147.3         # the newest tag — the last row of RELEASES.md
+       git checkout v0.152.0         # the newest tag — the last row of RELEASES.md
    Verify integrity against that row (since 0.57.0 every row lists
    each file's own sha256; a file the row calls unchanged keeps the
    hash of the last row that named it):
@@ -205,7 +205,9 @@ WHAT YOU NEED BEFORE STARTING
      user whose command list is whitelisted (rpcwhitelist, with
      rpcwhitelistdefault=0 beside it), holding no more than
      ONCHAIN_PAY_DAILY_SATS, topped up by hand — and a take-back seed
-     (ONCHAIN_PAY_TAKEBACK_SEED; back it up with .env). The adapter
+     (ONCHAIN_PAY_TAKEBACK_SEED; back it up with .env — since 0.148.0
+     every lock has its own take-back key, made from this seed and the
+     payment's hash, so one lock's key says nothing of another's). The adapter
      gains no right on LND. ONCHAIN_PAY_FEE_SATS (1,000) is the flat,
      non-refundable fee; the lock's own miner fee is the sender's at
      the live rate. ONCHAIN_PAY_ENABLED=false stops NEW payments only:
@@ -256,6 +258,75 @@ returns the record (ciphertext) or 404. Records live in `DATA_DIR/kits/<npub>.js
 KIT_MAX_BYTES (65,536) each; the store evicts the oldest untouched record beyond 20,000, never one
 touched in the last 90 days. `/health` advertises `kit_holder`. The standard is the wallet repository's
 docs/black-start-standard.md.
+
+**Paying BOLT 12 offers (0.149.0).** A wallet pays an offer by first asking it for an invoice. The request and its
+answer are onion messages, and a wallet's one connection is its provider. LND passes an onion message on only to a
+node it is connected to, and takes one only from a node it has a channel with. So this adapter serves two methods,
+inside the Lightning connection only (`onion-peers.js`): `lijox.onion_peers` lists the connected public nodes that
+take onion messages (a wallet of this provider is never listed), and `lijox.onion_connect {node}` has this node
+connect to a node of LND's public graph — only for a caller with a channel here, 6 in ten minutes for one caller
+and 30 for the box, 24 such connections open at once at most. No money moves and no channel is opened. The adapter
+does not close these connections (its LND key carries no right to disconnect a peer and none is asked for); one
+ends when the other node or LND ends it. While this node's LND passes onion messages, its registry record's `rpc`
+list carries the word `bolt12` beside `lsps0`, so a wallet can see before it connects that offers can be paid
+through this provider. Receiving by offer is not in this release.
+
+**Being paid by a BOLT 12 offer while the wallet is closed (0.150.0).** Off unless the operator turns it on
+(`OFFERS_ON=1` in the `.env`). A wallet makes an offer — a code that can be paid again and again — and, ahead of
+time, a stock of payment hashes with one hidden payment route each; the secrets stay on the phone. A separate small
+program on the box, the offers helper (the repository `lijox-offers`), answers a payer's request with a normal
+BOLT 12 invoice on the next unused hash. This adapter is only the link between the two (`offers-link.js`): five
+methods inside the Lightning connection (`lijox.offer_put`, `lijox.offer_entries`, `lijox.offer_issued`,
+`lijox.offer_drop`, `lijox.offer_invoice`), each passed to the helper's port on the box under the CALLER's own key,
+and two answers for the helper behind a shared secret that never leave the box (`/offers/facts`: the node's key, the
+block number and whether a wallet can receive an amount now; `/offers/connect`: the bounded connect of 0.149.0).
+The payment itself arrives as any payment for a closed wallet does: the hold, the wake and the release are the
+code that was there. While the helper answers, the registry record's `rpc` list carries the word `offers`. The
+helper's settings: `OFFERS_HELPER_URL` (default `http://127.0.0.1:8792`) and `OFFERS_SECRET_FILE` (the file the
+helper made at its first start).
+
+**A payment on a wallet's offer may open a new channel (0.151.0).** When a payer asks for an invoice for an amount
+the wallet has no room for — or the wallet has no channel yet — the helper (0.3.0) asks this adapter for a promise of
+a new channel (`/offers/jit`, for the helper on this box only, behind the shared secret) and puts the promise's
+channel number in the invoice's route. The promise is put among the adapter's own promises in the shape a single use
+new-channel invoice's has, so the hold, the wait for all shards, the open, the adapter's own payment and the settle
+are the code that was there. Two things differ from a single use invoice, both in `offers-link.js`: the opening fee
+comes OUT of what the payer sends (a payer of an offer pays the invoice's amount and nothing on top — the wallet's
+user sets the most it may be, 10,000 sats unless changed, and can turn the whole thing off), and no promise of the
+wallet is ever dropped to make room for one (a wallet has at most five at once; one that no payment came for is taken
+out two minutes after its invoice has run out). On with `OFFERS_ON=1`; `OFFERS_JIT=0` turns this part alone off. It
+is off by itself while the JIT guard has halted new channels.
+
+**Async payments: a payment for a closed wallet waits at the PAYER's provider (0.152.0).** Two parts, each a
+provider's own choice.
+*Receiving.* A wallet hands the offers helper (0.4.0, `OFFERS_ASYNC=1` in the helper's settings) a static invoice it
+signed itself, through `lijox.offer_static`. While the wallet is closed, a payer that can wait is given that static
+invoice first. The payer's side then sends the message "a payment is waiting"; the helper asks this adapter for one
+wake push (`/offers/wake`: "A payment is waiting. Open LiJ to receive it.") and, when the wallet's channel is active
+(`/offers/facts` now says `active`), answers "send it now". The payment then arrives like any payment.
+*Paying — the hold (`offer-hold.js`, `OFFER_HOLD=1`).* A LiJ wallet that pays such a payee does not send its payment
+into the network to wait there. It names the payment hash to this adapter (`lijox.offer_hold`) and sends the payment;
+the interceptor holds exactly that payment — a listed hash coming in from the listing wallet's own channel, nothing
+else — and the helper sends "a payment is waiting" on the payee's routes. When "send it now" comes back
+(`/offers/hold_go`, for the helper on this box only) the payment is let go and LND forwards it as its onion says. The
+wallet's user can cancel (`lijox.offer_hold_cancel`: the payment is sent back); a hold that has used up its blocks is
+sent back by the look every 30 seconds. So the payer's sats wait in the payer's own channel with its own provider,
+and no node further on has anything locked while the payee is away. The provider's settings: `OFFER_HOLD_MAX_PER_WALLET`
+(5 — payments held or listed for one sending wallet at once), `OFFER_HOLD_MAX_BLOCKS` (432, about 3 days),
+`OFFER_HOLD_FLOOR_BLOCKS` (160 — a payment with no more blocks left than this is sent back). No fee is taken for
+holding. The Console's card "Held for a closed payee" shows the settings, what is held, how the last holds ended and
+the helper's own numbers; it has no button. Both parts need an LND that hands the two async messages (onion message
+fields 72 and 74) to its subscribers: LND (Terminus) from its second build (`v0.21.8-beta-terminus-2`); LND 0.21.8 as
+released refuses a final field with an even number it does not know.
+
+**The write word (0.148.0).** A wallet may send, beside the signature, a write word `ww` (32 bytes, hex) that it
+makes by a hash from its 12 words for this holder alone. The first put that is taken as the newest and carries a
+word sets it: the holder keeps `sha256(ww)` with the record, never the word. From then on a put for that identity
+is taken only when both are good — the signature and the word — and any other is refused with 403 `WRITE_WORD`,
+whatever its sequence number; the kit held stands. So a kit signed by someone who has the identity's private key
+but not the 12 words cannot push the true kit out of a holder that keeps a word. A record with no word kept is
+handled as before 0.148.0. A reader is never given the word's hash. A holder that never held a wallet's kit takes
+the first word it is given; the wallet's own put is then refused there and the wallet is told.
 
 **The channel state file (0.126.0).** `POST /v1/peer-storage/put` takes `{ node_pubkey, nonce, signature, version,
 state_fp, file_b64 }` and keeps one encrypted file per wallet node key — 65,531 bytes at most, the size BOLT #1110

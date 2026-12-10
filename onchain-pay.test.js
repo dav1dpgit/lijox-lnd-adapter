@@ -129,7 +129,7 @@ const SEED = 'ab'.repeat(32);
   check(Q.lock_rate_sat_kvb === 5000 && Q.release_rate_sat_kvb === 5000, '0.122.0: the exact rates ride in sat per kilo-vbyte (lock 5000, the six-block suggestion 5000) — got ' + Q.lock_rate_sat_kvb + '/' + Q.release_rate_sat_kvb);
   check(Q.a.amount_sats === 1765 && Q.a.hash !== H && Q.b.amount_sats === 101700 && Q.b.hash === H, 'A = fee + lock fee under the provider\'s hash; B = the lock amount under the wallet\'s hash');
   check(lnd.invoices.get(H).cltv === '200' && lnd.invoices.get(Q.a.hash).cltv === '40', 'B\'s expiry 200 blocks, A\'s 40');
-  check(Q.L === rail.L && Q.refund_blocks === 144 && Q.stop_release_blocks === 12 && Q.min_conf === 1, 'L, the window, the stop margin, one confirmation');
+  check(Q.L === rail._takebackPubFor(H) && Q.L !== rail.L && /^0[23][0-9a-f]{64}$/.test(Q.L) && Q.refund_blocks === 144 && Q.stop_release_blocks === 12 && Q.min_conf === 1, 'L (0.148.0: this lock\'s own key, not the one key of before), the window, the stop margin, one confirmation');
   check(proofs[proofs.length - 1].recordId === 'quote:' + H, 'the proof is over quote:<hash>');
   const onDisk = JSON.parse(fs.readFileSync(path.join(dir, 'onchain-pay', H + '.json'), 'utf8'));
   check(onDisk.state === 'quoted' && /^[0-9a-f]{64}$/.test(onDisk.hmac) && onDisk.client_pubkey === CLIENT, 'the record on disk, HMAC\'d, keyed by hash and client');
@@ -151,7 +151,8 @@ const SEED = 'ab'.repeat(32);
     check(hc === rec.lock_block && hs === rec.lock_block && hc > 0, '0.120.3: both watches registered with the lock\'s block as the height hint (LND requires > 0; the backward scan\'s bound): ' + hc); }
   check(core.st.sent.length === 1 && core.st.sent[0].params.replaceable === true && core.st.sent[0].params.fee_rate === 5 && Math.round(core.st.sent[0].params.amount * 1e8) === 101700, 'the lock: sendtoaddress of 101,700 sats, replaceable, at the live rate');
   check(rec.T === 975000 + 144 && rec.lock_block === 975000, 'T = the block at the lock + 144');
-  const script = btc.handoverScript(H, W, rail.L, rec.T);
+  const script = btc.handoverScript(H, W, rec.L, rec.T);
+  check(rec.L === Q.L, '0.148.0: the record keeps the quote\'s L');
   check(core.st.sent[0].params.address === btc.p2wshAddress(script) && rec.handover_address === core.st.sent[0].params.address, 'the hand-over address is the script of H, W, L, T');
   check(rec.lock_vout === 1 && rec.lock_txids.length === 1, 'the output index found from the transaction (the change sits at 0)');
   check(lnd.settled.length === 1 && lnd.settled[0] === Q.a.hash, 'A settled the moment the lock went; B not');
@@ -200,8 +201,8 @@ const SEED = 'ab'.repeat(32);
   check(tb.locktime === rec2.T && tb.inputs[0].txid === rec2.lock_txids[0] && tb.inputs[0].vout === rec2.lock_vout && tb.inputs[0].sequence === 0xfffffffd, 'the take-back spends the lock at T, replaceable');
   check(tb.outputs.length === 1 && tb.outputs[0].script.equals(btc.addressToScript(core.floatAddr)) && tb.outputs[0].value + rec2.takeback_fee_sats === 101700, 'to the float\'s own address, value less fee');
   check(core.st.calls.some((c) => c.method === 'getaddressinfo') && core.st.calls.some((c) => c.method === 'testmempoolaccept') && core.st.calls.filter((c) => c.method === 'gettransaction' && c.params[0] === rec2.lock_txids[0]).length >= 1, 'controls: the destination checked, the mempool asked first, the lock re-read');
-  const w = tb.inputs[0].witness; const sh = btc.sighashBip143(tb, 0, btc.handoverScript(H2, W, rail.L, rec2.T), 101700);
-  check(w.length === 3 && w[1].length === 0 && btc.verifyDer(sh, w[0], Buffer.from(rail.L, 'hex')), 'signed by L over the rebuilt script');
+  const w = tb.inputs[0].witness; const sh = btc.sighashBip143(tb, 0, btc.handoverScript(H2, W, rec2.L, rec2.T), 101700);
+  check(w.length === 3 && w[1].length === 0 && btc.verifyDer(sh, w[0], Buffer.from(rec2.L, 'hex')) && !btc.verifyDer(sh, w[0], Buffer.from(rail.L, 'hex')) && rec2.L === rail._takebackPubFor(H2) && rec2.L !== Q.L, 'signed by L over the rebuilt script (0.148.0: by the second lock\'s own key — another key than the first lock\'s, and not the old one key)');
   await nt.spends.get(rec2.lock_txids[0] + ':' + rec2.lock_vout)({ spending_txid: rec2.takeback_txids[0], height: rec2.T + 1, raw_hex: core.st.raw[core.st.raw.length - 1] });
   check(rec2.state === 'taken_back' && lnd.cancelled.includes(H2) && !lnd.settled.includes(H2), 'the take-back in a block: B cancelled, never settled');
   check(pl.some((x) => x.k === 'onchain_pay_takeback'), 'PL: the take-back\'s chain cost');
@@ -221,6 +222,36 @@ const SEED = 'ab'.repeat(32);
     await rail._takeBack(rec3, core.st.tip); check(core.st.raw.length === before && /does not match the record/.test(logs[logs.length - 1]), 'control 2: the lock on the chain must match the rebuilt script and amount'); core.st.txs.get(rec3.lock_txids[0]).hex = realHex;
     await rail._takeBack(rec3, core.st.tip - 1); check(core.st.raw.length === before, 'control 4: never before T');
     await rail._takeBack(rec3, core.st.tip); check(core.st.raw.length === before + 1 && rec3.state === 'taking_back', 'with every control passed, the take-back goes');
+  }
+  // ── 0.148.0: a lock quoted BEFORE 0.148.0 (its record carries the one old key) is taken back with the old key; a
+  //    record whose L is not a key this box's seed makes is refused ──
+  {
+    const secret4 = crypto.createHash('sha256').update('secret four').digest(); const H4 = sha256Hex(secret4);
+    const base4 = Object.assign({}, base, { payment_hash: H4 });
+    r = await route(rail, 'POST', '/v1/onchain-pay/quote', base4);
+    const rec4 = rail.records().get(H4);
+    check(r.status === 200 && rec4.L === rail._takebackPubFor(H4) && rec4.L !== rail.L, 'a new quote carries its own key');
+    rec4.L = rail.L; rail._persist(rec4);   // as a quote made by 0.147.3 stands on disk: the one key, under the record's own HMAC
+    await route(rail, 'POST', '/v1/onchain-pay/open', base4); lnd.accept(rec4.a_hash); lnd.accept(H4); await tm.run();
+    check(rec4.state === 'locked' && rec4.handover_address === btc.p2wshAddress(btc.handoverScript(H4, W, rail.L, rec4.T)), 'its lock is the script of the OLD key');
+    core.st.txs.get(rec4.lock_txids[0]).confirmations = 1; core.st.tip = Math.max(core.st.tip, rec4.T);
+    const before4 = core.st.raw.length;
+    await rail._takeBack(rec4, core.st.tip);
+    const tb4 = btc.parse(core.st.raw[core.st.raw.length - 1]);
+    const sh4 = btc.sighashBip143(tb4, 0, btc.handoverScript(H4, W, rail.L, rec4.T), rec4.lock_sats);
+    check(core.st.raw.length === before4 + 1 && rec4.state === 'taking_back' && btc.verifyDer(sh4, tb4.inputs[0].witness[0], Buffer.from(rail.L, 'hex')), 'a lock quoted before 0.148.0 is taken back, signed by the old key');
+
+    const secret5 = crypto.createHash('sha256').update('secret five').digest(); const H5 = sha256Hex(secret5);
+    const base5 = Object.assign({}, base, { payment_hash: H5 });
+    await route(rail, 'POST', '/v1/onchain-pay/quote', base5);
+    const rec5 = rail.records().get(H5);
+    const stranger = btc.pubkeyOf(crypto.createHash('sha256').update('a key this box does not hold').digest()).toString('hex');
+    rec5.L = stranger; rail._persist(rec5);   // a record whose L no seed of this box makes (a box restored with another seed would see this)
+    await route(rail, 'POST', '/v1/onchain-pay/open', base5); lnd.accept(rec5.a_hash); lnd.accept(H5); await tm.run();
+    core.st.txs.get(rec5.lock_txids[0]).confirmations = 1; core.st.tip = Math.max(core.st.tip, rec5.T);
+    const before5 = core.st.raw.length;
+    await rail._takeBack(rec5, core.st.tip);
+    check(core.st.raw.length === before5 && rec5.takeback_error === 'key mismatch' && /not the record's L/.test(logs[logs.length - 1]), 'a record whose L this box\'s seed does not make: the take-back is refused, nothing is sent');
   }
   // ── Off: new quotes refused, the open ones run ──
   {
@@ -245,7 +276,7 @@ const SEED = 'ab'.repeat(32);
   }
   // ── the summary (the Float pane) ──
   const sm = rail.summary();
-  check(sm.float.ok === true && sm.take_back_key === rail.L && sm.provider_fees_sats >= 1000 && Array.isArray(sm.ended) && sm.ended.some((e) => e.state === 'done') && sm.ended.some((e) => e.state === 'taken_back'), 'the Float pane\'s summary: the float, L, fees earned, the ended rows');
+  check(sm.float.ok === true && sm.take_back_key === 'each' && sm.take_back_key_before_0148 === rail.L && sm.provider_fees_sats >= 1000 && Array.isArray(sm.ended) && sm.ended.some((e) => e.state === 'done') && sm.ended.some((e) => e.state === 'taken_back'), 'the Float pane\'s summary: the float, L, fees earned, the ended rows');
   console.log((bad ? 'FAIL' : 'PASS') + ' · onchain-pay.test.js · ' + (n - bad) + ' passed, ' + bad + ' failed');
   process.exit(bad ? 1 : 0);
 })().catch((e) => { console.log('FAIL · threw: ' + (e.stack || e)); process.exit(1); });

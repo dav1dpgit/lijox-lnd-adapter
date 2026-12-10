@@ -61,7 +61,22 @@ function createOnchainPayRail(deps) {
   };
   const seedHex = String(env.ONCHAIN_PAY_TAKEBACK_SEED || '');
   const seed = isHex(seedHex, 64) ? Buffer.from(seedHex, 'hex') : null;
-  const takebackKey = seed ? crypto.createHmac('sha256', seed).update('lij-onchain-pay-takeback-v1').digest() : null;
+  // 0.148.0 (S76 Mon 2026-12-07, DP "Go on repairs as recommended (1, 3, 4 and 8)" / "go on the three rounds" — the
+  // public key review, finding 4; wallet repo docs/design/onchain-pay/takeback-key-r1.md): A TAKE-BACK KEY FOR EACH
+  // LOCK. Until 0.147.3 one key took back every lock, and its public half is in every lock's script — on the chain
+  // from the first lock that is spent. Now each quote's key is HMAC(the seed, "lij-onchain-pay-takeback-v2" || the
+  // payment hash H). At a take-back the key is made again from the record's H and must be the record's own L
+  // (takebackKeyOf); a record quoted before 0.148.0 carries the old L and is signed by the old key. The wallet takes L
+  // from each quote and compares it with nothing: no wallet change.
+  const takebackKey = seed ? crypto.createHmac('sha256', seed).update('lij-onchain-pay-takeback-v1').digest() : null;   // the one key of every lock quoted before 0.148.0
+  const takebackKeyFor = (hashHex) => crypto.createHmac('sha256', seed).update('lij-onchain-pay-takeback-v2').update(Buffer.from(hashHex, 'hex')).digest();
+  const takebackPubFor = (hashHex) => btc.pubkeyOf(takebackKeyFor(hashHex)).toString('hex');
+  const takebackKeyOf = (r) => {
+    if (!seed || !r || !isHex(r.hash, 64)) return null;
+    if (r.L === L) return takebackKey;
+    const k = takebackKeyFor(r.hash);
+    return btc.pubkeyOf(k).toString('hex') === r.L ? k : null;
+  };
   const recordKey = seed ? crypto.createHmac('sha256', seed).update('lij-onchain-pay-records-v1').digest() : null;
   const L = takebackKey ? btc.pubkeyOf(takebackKey).toString('hex') : null;
   const ready = () => !!(coreRpc && seed);
@@ -298,8 +313,10 @@ function createOnchainPayRail(deps) {
     const dest = await coreRpc.call('getnewaddress', ['lij-onchain-pay take-back', 'bech32']);
     const info = await coreRpc.call('getaddressinfo', [dest]);
     if (!info || info.ismine !== true) { log(`[ONCHAIN-PAY] ${short(r.hash)}: the take-back address is not the float's — REFUSED`); r.takeback_error = 'dest not ours'; persist(r); return; }   // 3
+    const tbKey = takebackKeyOf(r);   // 0.148.0: this lock's own key, made again from H; a record from before 0.148.0: the old key
+    if (!tbKey) { log(`[ONCHAIN-PAY] ${short(r.hash)}: the take-back key made from this box's seed is not the record's L — take-back REFUSED`); r.takeback_error = 'key mismatch'; persist(r); return; }
     const rate = Math.max(1, await liveLockRate().catch(() => 1)) + (r.takeback_txids || []).length * 2;   // a replacement pays at least 2 sat/vB more
-    const built = btc.buildTakeBack({ lockTxid, lockVout: r.lock_vout, lockValue: r.lock_sats, script, T: r.T, destScript: btc.addressToScript(dest, network), feeRateSatVb: rate, privkey: takebackKey });
+    const built = btc.buildTakeBack({ lockTxid, lockVout: r.lock_vout, lockValue: r.lock_sats, script, T: r.T, destScript: btc.addressToScript(dest, network), feeRateSatVb: rate, privkey: tbKey });
     const acc = await coreRpc.call('testmempoolaccept', [[built.hex]]);                                                                   // 5
     const a0 = Array.isArray(acc) ? acc[0] : null;
     if (!a0 || a0.allowed !== true) { r.takeback_error = 'testmempoolaccept: ' + ((a0 && a0['reject-reason']) || 'refused'); persist(r); log(`[ONCHAIN-PAY] ${short(r.hash)}: the take-back was refused by the mempool check (${r.takeback_error}) — next block`); return; }
@@ -424,7 +441,8 @@ function createOnchainPayRail(deps) {
         aBolt11 = await mintHold({ hashHex: aHash, valueMsat: (providerFee + lockFee) * 1000, cltvExpiry: S.a_expiry_blocks, memo: 'Lightning in a Jar · pays on-chain · fee', expiryS: 900 });
         bBolt11 = await mintHold({ hashHex: hash, valueMsat: lockSats * 1000, cltvExpiry: S.b_expiry_blocks, memo: 'Lightning in a Jar · pays on-chain', expiryS: 900 });
       } catch (e) { await cancel(aHash); return j({ ok: false, error: 'could not mint the invoices: ' + e.message }, 502); }
-      const r = { hash, client_pubkey: client, W, L, recipient, amount_sats: amount, release_fee_sats: releaseFee, reserve_sats: reserve, lock_sats: lockSats, provider_fee_sats: providerFee, lock_fee_sats: lockFee, lock_rate_sat_vb: rate, release_rate_sat_vb: releaseRate,
+      const Lq = takebackPubFor(hash);   // 0.148.0: this lock's own take-back key
+      const r = { hash, client_pubkey: client, W, L: Lq, recipient, amount_sats: amount, release_fee_sats: releaseFee, reserve_sats: reserve, lock_sats: lockSats, provider_fee_sats: providerFee, lock_fee_sats: lockFee, lock_rate_sat_vb: rate, release_rate_sat_vb: releaseRate,
         a_hash: aHash, a_preimage: aPreimage, a_bolt11: aBolt11, b_bolt11: bBolt11, state: 'quoted', quoted_at: now(), lock_txids: [], takeback_txids: [] };
       recs.set(hash, r); persist(r); leaseTouch(client, 'onchain-pay');
       log(`[ONCHAIN-PAY] ${short(hash)}: quoted for ${client.slice(0, 16)}… — ${amount} sats to the recipient, lock ${lockSats}, A ${providerFee + lockFee} (${rate} sat/vB)`);
@@ -432,7 +450,7 @@ function createOnchainPayRail(deps) {
       // rates also ride in sat per kilo-vbyte, whole numbers for the engine — the lock's, and Core's six-block estimate as the
       // suggestion for the release
       return j({ ok: true, payment_hash: hash, provider_fee_sats: providerFee, lock_fee_sats: lockFee, lock_rate_sat_vb: rate, lock_rate_sat_kvb: kvb(rate), release_rate_sat_kvb: kvb(releaseRate), lock_sats: lockSats, a: { bolt11: aBolt11, amount_sats: providerFee + lockFee, hash: aHash }, b: { bolt11: bBolt11, amount_sats: lockSats, hash },
-        L, refund_blocks: S.refund_blocks, t_min_offset: S.refund_blocks - 4, t_max_margin: S.b_margin_blocks, b_expiry_blocks: S.b_expiry_blocks, stop_release_blocks: S.stop_release_blocks, min_conf: 1, valid_for_ms: S.quote_valid_ms, provider: localPubkey() });
+        L: Lq, refund_blocks: S.refund_blocks, t_min_offset: S.refund_blocks - 4, t_max_margin: S.b_margin_blocks, b_expiry_blocks: S.b_expiry_blocks, stop_release_blocks: S.stop_release_blocks, min_conf: 1, valid_for_ms: S.quote_valid_ms, provider: localPubkey() });
     }
     const r = recs.get(hash);
     if (!r || r.client_pubkey !== client) return j({ ok: false, error: 'not found' }, 404);   // never described to another wallet
@@ -477,11 +495,11 @@ function createOnchainPayRail(deps) {
     const ended = all.filter((r) => END_STATES.includes(r.state) || r.state === 'spent_unknown');
     const fees = all.filter((r) => r.a_settled_at).reduce((s, r) => s + r.provider_fee_sats, 0);
     const chain = all.reduce((s, r) => s + (r.takeback_fee_sats || 0) + Math.max(0, (r.lock_fee_paid_sats || 0) - (r.lock_fee_sats || 0)), 0);
-    return { float: floatState, topup: topup, settings: S, take_back_key: L, enabled: S.enabled, ready: ready(), open: opens.map(publicRec), ended: ended.sort((a, b) => (b.ended_at || 0) - (a.ended_at || 0)).slice(0, 50).map(publicRec),
+    return { float: floatState, topup: topup, settings: S, take_back_key: 'each', take_back_key_before_0148: L, enabled: S.enabled, ready: ready(), open: opens.map(publicRec), ended: ended.sort((a, b) => (b.ended_at || 0) - (a.ended_at || 0)).slice(0, 50).map(publicRec),
       locked_24h_sats: lockedLast24h(), reserved_sats: reservedSats(), remaining_sats: floatRemaining(), due_soon: opens.filter((r) => r.T).map((r) => ({ hash: r.hash, T: r.T })), provider_fees_sats: fees, chain_costs_sats: chain, boot_refused: bootRefused.slice() };
   }
 
-  return { handle, boot, tick, capability, summary, probeFloat, topupAddress, settings: () => S, records: () => recs, _takeBack: takeBack, _onHandoverSpent: onHandoverSpent, _sendLock: sendLock, L };
+  return { handle, boot, tick, capability, summary, probeFloat, topupAddress, settings: () => S, records: () => recs, _takeBack: takeBack, _onHandoverSpent: onHandoverSpent, _sendLock: sendLock, L, _takebackPubFor: takebackPubFor, _persist: persist };
 }
 
 module.exports = { createOnchainPayRail, OPEN_STATES, END_STATES };
