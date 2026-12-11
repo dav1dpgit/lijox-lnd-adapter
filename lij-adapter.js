@@ -2319,6 +2319,27 @@ async function sendToRouteV2Hard(client, hash, route, timeoutMs, tag) {
 const OFFLINE_HOLD_ENABLED = process.env.LSPS2_OFFLINE_HOLD_ENABLED !== 'false';
 const OFFLINE_HOLD_CAP_MS = parseInt(process.env.LSPS2_OFFLINE_HOLD_CAP_MS || '180000', 10);
 const OFFLINE_MIN_HEADROOM_BLOCKS = parseInt(process.env.LSPS2_OFFLINE_MIN_HEADROOM_BLOCKS || '18', 10);
+// ── 0.152.2 (S77 Fri 2026-12-11 — read at that session's open and shown with this file's own timer and replay: the
+// refund timer of a parked payment ran on while the adapter's own part for that payment was under way. A hold shorter
+// than an opening takes failed the payer's payment back, and the opening went on and paid the wallet. The operator's
+// words: "Yes, Go, and fix this on this round" — the three rules, and Payment holding "Off" at the same time; the
+// wallet repo's docs/design/htlc/refund-timer-r2.md).
+// THE RULE: ONCE THE ADAPTER HAS BEGUN ITS OWN PART FOR A PARKED PAYMENT, THE RESULT OF THAT PART DECIDES.
+//   R1  the replay marks the parked record (`_delivering`) from the moment it starts an opening or a direct delivery
+//       until that part has ended, and a later turn of the replay leaves a marked record alone;
+//   R2  a refund timer that runs out on a marked record writes nothing: it notes that the hold's time is over
+//       (`_holdOver`) and looks again every JIT_HOLD_OVER_LOOK_MS. After that note nothing new is started for the
+//       payment; a part that ends without an answer leaves the record to the next look, which fails it back;
+//   R3  before the adapter opens and again before it pays (openChannelAndForward), and before a direct delivery pays
+//       (trampolineForwardHeld): an answer already written for the hash means nothing is paid and nothing is published.
+// PAYMENT HOLDING "OFF" MEANS ONE THING ON EVERY PATH: nothing is held for a wallet that is away, and a wallet that is
+// open is served. Until now: a payment that needs a new channel on an invoice with an amount was refused for an OPEN
+// wallet too; and on an invoice without an amount a wallet set to Off was held for up to this provider's own limit
+// (a hold of 0 handed to the timer was read as "no choice"). Now a wallet set to Off that is awake by the look at
+// once's own test is parked for its opening only — JIT_NO_HOLD_OPEN_MS, and R2 above — and in every other case its
+// payment is failed back at once. The provider's own switch (LSPS2_OFFLINE_HOLD_ENABLED=false) is as it was.
+const JIT_NO_HOLD_OPEN_MS = 15000;     // a wallet set to Off, awake: the parking that lets its channel be opened
+const JIT_HOLD_OVER_LOOK_MS = 5000;    // the hold's time is over and the adapter's own part is under way: look again
 
 // ── D-1 2c: Web Push wake infrastructure ────────────────────────────────────
 // Subscriptions are written via the signed-challenge POST /lsps2/push-subscribe
@@ -4729,13 +4750,19 @@ async function handleInterceptedHtlc(req) {
       const _dTip = (await lndGet('/v1/getinfo').catch(() => null))?.block_height || 0;
       const _dAutoFail = parseInt(req.auto_fail_height, 10) || 0;
       const _dMargin = _dAutoFail - _dTip;
-      const _dCap = clientHoldCapMs(promise.client_pubkey);
+      // 0.152.2: Payment holding "Off" (a hold of 0) and a wallet that is OPEN. The link is up here; the wallet is
+      // awake when it was heard within the look at once's own window. Then the payment is parked for its opening
+      // only (JIT_NO_HOLD_OPEN_MS; the timer waits for an opening under way, R2). Not awake: failed back at once,
+      // as before.
+      const _dWish = clientHoldCapMs(promise.client_pubkey);
+      const _dOffAwake = _dWish <= 0 && jitLookAtOnceWindowMs() > 0 && walletRecentlyActive(promise.client_pubkey, jitLookAtOnceWindowMs());
+      const _dCap = _dWish > 0 ? _dWish : (_dOffAwake ? JIT_NO_HOLD_OPEN_MS : 0);
       if (!OFFLINE_HOLD_ENABLED || _dCap <= 0 || _dTip <= 0 || _dAutoFail <= 0 || _dMargin < OFFLINE_MIN_HEADROOM_BLOCKS) {
-        console.log(`[LSPS2] JIT match but hold gates closed (hold=${OFFLINE_HOLD_ENABLED}, cap=${_dCap}, margin=${_dMargin}) — FAIL fast payment_hash=${paymentHashHex}`);
+        console.log(`[LSPS2] JIT match but hold gates closed (hold=${OFFLINE_HOLD_ENABLED}, cap=${_dCap}${_dWish <= 0 ? ', Payment holding is Off for this wallet and it was not heard within the look at once\'s window' : ''}, margin=${_dMargin}) — FAIL fast payment_hash=${paymentHashHex}`);
         offlineHtlcsFailed += 1;
         return FAIL_TEMP;
       }
-      console.log(`[LSPS2] JIT match: scid=${outgoingScidHex} payment_hash=${paymentHashHex} — HOLDING (unified path v0.54.1; cap ${Math.round(_dCap/1000)}s, margin=${_dMargin}) — replay opens on proven wallet activity`);
+      console.log(`[LSPS2] JIT match: scid=${outgoingScidHex} payment_hash=${paymentHashHex} — HOLDING (unified path v0.54.1; cap ${Math.round(_dCap/1000)}s, margin=${_dMargin}) — ${_dWish > 0 ? 'replay opens on proven wallet activity' : 'Payment holding is Off for this wallet and it is awake: parked for its opening only'}`);
       try { SM.emit('hold_created', { hash: paymentHashHex, cap_ms: _dCap, via: 'jit-unified' }); } catch (_) {}
       // v0.55.3 A6: retries of a HELD payment are duplicates, not MPP
       // siblings. For a fixed promise, once the held sum already covers the
@@ -4928,6 +4955,15 @@ function scheduleHtlcWatchdog(paymentHashHex, autoFailHeight, capMs) {
       return;
     }
     const held = pendingHtlcsForOfflineWallets.get(paymentHashHex);
+    if (held && held._delivering) {   // 0.152.2 (R2): the adapter's own part for this payment is under way — its result decides, the timer writes nothing
+      if (!held._holdOver) {
+        held._holdOver = Date.now();
+        console.warn(`[LSPS2] watchdog: the hold of ${paymentHashHex.slice(0,16)}… has run out while the adapter's own part for it is under way (${held._delivering}) — that part decides; nothing new is started for this payment`);
+      }
+      htlcWatchdogs.delete(paymentHashHex);
+      scheduleHtlcWatchdog(paymentHashHex, autoFailHeight, JIT_HOLD_OVER_LOOK_MS);
+      return;
+    }
     if (!held) {
       // v0.54.1 (b): record gone but resolution never written — the exact
       // orphan class of 2026-08-16 (sender stuck pending until CLTV).
@@ -5201,10 +5237,11 @@ async function flushVariable(promise, scidHex, paymentHashHex) {
     const holdTip = (await lndGet('/v1/getinfo').catch(() => null))?.block_height || 0;
     const holdAutoFail = (promise._var_min_autofail === Number.POSITIVE_INFINITY) ? 0 : promise._var_min_autofail;
     const holdMargin = holdAutoFail - holdTip;
-    const varCanHold = OFFLINE_HOLD_ENABLED && holdTip > 0 && holdAutoFail > 0 && holdMargin >= OFFLINE_MIN_HEADROOM_BLOCKS;
+    const varWish = clientHoldCapMs(promise.client_pubkey);   // 0.152.2: Payment holding "Off" holds nothing here either (a hold of 0 used to reach the timer and was held for this provider's own limit)
+    const varCanHold = OFFLINE_HOLD_ENABLED && varWish > 0 && holdTip > 0 && holdAutoFail > 0 && holdMargin >= OFFLINE_MIN_HEADROOM_BLOCKS;
     const varParts = Array.from(promise._shards.values());
     if (!varCanHold) {
-      console.warn(`[LSPS2] v0.25 flush: receiver offline and hold unavailable (enabled=${OFFLINE_HOLD_ENABLED}, margin=${holdMargin}/${OFFLINE_MIN_HEADROOM_BLOCKS}) — FAILing all ${varParts.length} part(s)`);
+      console.warn(`[LSPS2] v0.25 flush: receiver offline and hold unavailable (enabled=${OFFLINE_HOLD_ENABLED}, wallet dial=${Math.round(varWish / 1000)}s, margin=${holdMargin}/${OFFLINE_MIN_HEADROOM_BLOCKS}) — FAILing all ${varParts.length} part(s)`);
       for (const sh of varParts) {
         writeOne({ incoming_circuit_key: sh.incoming_circuit_key, action: 'FAIL', failure_code: 15 });
       }
@@ -5500,6 +5537,12 @@ async function openChannelAndForward(req, promise, scidHex, paymentHashHex) {
     try { SM.emit('forward_result', { hash: paymentHashHex, ok: false, code: 'a3_cap' }); } catch (_) {}   // 0.62.0: the SM showed HOLDING@1173s after this fail-back
     return FAIL_TEMP;
   }
+  if (resolvedHtlcHashes.has(paymentHashHex)) {   // 0.152.2 (R3): an answer has already been written for this hash — nothing opens
+    trampolineForwardsFailed += 1;
+    console.error(`[LSPS2] 0.152.2: an answer was already written for ${paymentHashHex.slice(0,16)}… — no channel is opened for it`);
+    jitFailSiblings(promise, req, 'answered already');
+    return FAIL_TEMP;
+  }
   const _a3ChansBefore = await jitChannelsToPeer(promise.client_pubkey);   // 0.62.0: baseline for the A3 release check
   // Step 1: open channel.
   const channelSizeSats = computeChannelSizeSats(promise.payment_size_msat);
@@ -5598,7 +5641,7 @@ async function openChannelAndForward(req, promise, scidHex, paymentHashHex) {
         });
         offlineHtlcsHeld += 1;
         if (_b18b13First) {
-          const _holdMs = scheduleHtlcWatchdog(paymentHashHex, autoFail, clientHoldCapMs(promise.client_pubkey));  /* v0.54.5: per-client */
+          const _holdMs = scheduleHtlcWatchdog(paymentHashHex, autoFail, clientHoldCapMs(promise.client_pubkey) || JIT_NO_HOLD_OPEN_MS);  /* v0.54.5: per-client · 0.152.2: a wallet set to Off is parked for one more try at its opening, not for this provider's own limit */
           sendWakePush(promise.client_pubkey, _holdMs).catch(() => {});   /* 0.88.1: the window actually held */
         }
         return null;  // HOLD — reconnect-poll replays through openChannelAndForward
@@ -5704,6 +5747,14 @@ async function openChannelAndForward(req, promise, scidHex, paymentHashHex) {
     }],
   };
 
+  if (resolvedHtlcHashes.has(paymentHashHex)) {   // 0.152.2 (R3): answered while the channel was being opened — the adapter does not pay, and nothing is published
+    trampolineForwardsFailed += 1;
+    console.error(`[LSPS2] 0.152.2: ${paymentHashHex.slice(0,16)}… was answered while its channel was being opened — the adapter's own payment is NOT sent; the channel is given up`);
+    jitGuard.fail(_guardCp, 'answered during the opening');
+    if (_held) jitHeldFailed(_guardCp, 'answered during the opening');
+    jitFailSiblings(promise, req, 'answered during the opening');
+    return FAIL_TEMP;
+  }
   console.log(`[LSPS2] sendToRouteV2: forwarding ${forwardAmountMsat}msat to ${promise.client_pubkey.slice(0,16)}… via scid=${newChannelScid}`);
   let htlcAttempt;
   try {
@@ -5947,6 +5998,8 @@ async function processPendingHtlcsForPubkey(pubkeyHex, opts) {
     if (held.client_pubkey.toLowerCase() !== pubkeyHex.toLowerCase()) continue;
     if (_only && String(paymentHashHex).toLowerCase() !== _only) continue;   // 0.147.0: the look at once touches the payment just parked and no other
     if (_atOnce && held.kind === 'forward') continue;                        // 0.147.0: … and only a JIT payment; a payment parked for a channel coming back keeps the poll's rhythm
+    if (held._delivering) continue;                                          // 0.152.2 (R1): the adapter's own part for this payment is under way, begun by an earlier turn — this turn leaves the record alone (no second delivery, no other answer)
+    if (held._holdOver) continue;                                            // 0.152.2 (R2): the hold's time is over — nothing new is started; the timer's next look fails it back
     // B-1v2: forward-kind holds (existing channel, peer was offline) replay
     // by simply RESUMEing -- LND forwards over the now-live channel. Requires
     // the CHANNEL active, not just the peer; if not yet, skip this tick
@@ -5967,6 +6020,7 @@ async function processPendingHtlcsForPubkey(pubkeyHex, opts) {
       // fraction the recipient can never claim — M3a2 specimen).
       if (jitInflight.has(paymentHashHex)) continue;   // 0.114.0 (F1): the probe owns a parked hash — no second send, no RESUME
       if (invSec && (!held.entries || held.entries.length === 1)) {
+        held._delivering = 'a direct delivery';   // 0.152.2 (R1): from here the refund timer waits for this delivery
         try {
           const done = await trampolineForwardHeld(held, paymentHashHex, invSec);
           if (done === 'inflight') continue;   // 0.114.0 (F1): parked; the held record and its watchdog stay (the watchdog re-arms while parked)
@@ -5978,7 +6032,11 @@ async function processPendingHtlcsForPubkey(pubkeyHex, opts) {
           console.warn(`[B-10] trampoline did not complete for ${paymentHashHex.slice(0,16)}... -- falling back to RESUME path`);
         } catch (e) {
           console.error(`[B-10] trampoline error for ${paymentHashHex.slice(0,16)}...: ${e.message} -- falling back to RESUME path`);
+        } finally {
+          held._delivering = null;   // 0.152.2 (R1): the delivery has ended, whatever its end
         }
+        if (pendingHtlcsForOfflineWallets.get(paymentHashHex) !== held) continue;   // 0.152.2 (R3): the record is no longer this one — it was answered elsewhere; nothing is handed back to LND
+        if (held._holdOver) continue;   // 0.152.2 (R2): the hold's time ran out during the delivery — no RESUME; the timer's next look fails it back
       }
       try {
         const chans = await lndGet('/v1/channels').catch(() => null);
@@ -6036,6 +6094,7 @@ async function processPendingHtlcsForPubkey(pubkeyHex, opts) {
     }
     if (inFlightOpens.has(held.promise_ref)) continue;
     inFlightOpens.add(held.promise_ref);  /* v0.54.1 (c): guard set BEFORE the open — the replay is now the ONLY opener, and two ticks can never double-open */
+    held._delivering = 'an opening';   // 0.152.2 (R1): from here the refund timer waits for this opening
 
     const _jitEntries = held.entries || [ {
       incoming_circuit_key: held.incoming_circuit_key,
@@ -6112,12 +6171,17 @@ async function processPendingHtlcsForPubkey(pubkeyHex, opts) {
     openChannelAndForward(syntheticReq, promise, held.promise_ref, paymentHashHex)
       .then((resp) => {
         inFlightOpens.delete(held.promise_ref);
+        held._delivering = null;   // 0.152.2 (R1): the opening has ended
         // v0.54.1 (a): openChannelAndForward returning null means HOLD —
         // the open failed and B-13 re-parked the payment. The held record
         // and its refund timer MUST survive; only a resolution actually
         // WRITTEN to LND may clear them. This is the 2026-08-16 root cause.
         if (!resp) {
-          console.warn(`[LSPS2] replay: open returned HOLD/no-result for ${paymentHashHex.slice(0,16)}… — held payment and refund timer stay in place`);
+          console.warn(`[LSPS2] replay: open returned HOLD/no-result for ${paymentHashHex.slice(0,16)}… — held payment and refund timer stay in place${held._holdOver ? ' (the hold\'s time is over: the timer\'s next look fails it back unless LND still owns the adapter\'s payment)' : ''}`);
+          return;
+        }
+        if (resp.action === 'FAIL' && pendingHtlcsForOfflineWallets.get(paymentHashHex) !== held) {   // 0.152.2 (R3): answered elsewhere while the opening ran, and the opening paid nothing — no second FAIL is written
+          console.warn(`[LSPS2] replay: ${paymentHashHex.slice(0,16)}… was answered while its opening ran — the opening paid nothing; nothing more is written`);
           return;
         }
         if (resp && htlcInterceptor && htlcInterceptor.getCounters()._lastWrite) {
@@ -6146,6 +6210,7 @@ async function processPendingHtlcsForPubkey(pubkeyHex, opts) {
       })
       .catch((e) => {
         inFlightOpens.delete(held.promise_ref);
+        held._delivering = null;   // 0.152.2 (R1)
         console.error(`[LSPS2] held-HTLC processing failed for ${paymentHashHex.slice(0,16)}…: ${e.message}`);
         // Leave HTLC in held-state for watchdog to FAIL on expiry.
       });
@@ -6624,6 +6689,10 @@ async function trampolineForwardHeld(held, paymentHashHex, invSec) {
     }],
   };
   const paymentHash = Buffer.from(paymentHashHex, 'hex');
+  if (resolvedHtlcHashes.has(paymentHashHex) || pendingHtlcsForOfflineWallets.get(paymentHashHex) !== held) {   // 0.152.2 (R3): the payer's payment has been answered, or is no longer this parked record — the adapter does not pay
+    console.warn(`[B-10] 0.152.2: ${String(paymentHashHex).slice(0,16)}… ${resolvedHtlcHashes.has(paymentHashHex) ? 'has an answer written already' : 'is no longer parked under this record'} — not paid on`);
+    return false;
+  }
   console.log(`[B-10] trampoline: forwarding ${amtMsat}msat to ${held.client_pubkey.slice(0,16)}... via scid=${scidDec} (held forward)`);
   try { SM.emit('trampoline', { hash: paymentHashHex, phase: 'start' }); } catch (_) {}   // 0.80.0: the census follows the delivery
   let htlcAttempt;

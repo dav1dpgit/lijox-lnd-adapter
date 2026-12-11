@@ -1455,3 +1455,46 @@ repository's copy of LND's list names (`router.proto`), and never says which nod
 LIMIT KNOWN AT RELEASE: the wait was tested against a stand-in for LND's list; at release it had not yet waited on a
 box. After a failed open the invoice of that promise still cannot be paid (one open for one promise stands); a payer's
 wallet that asks the offer for a new invoice gets a new promise.
+
+**0.152.2.** The refund timer of a parked payment waits for the adapter's own part, and Payment holding "Off" means
+one thing on every path. FOUND 2026-12-11 by reading, then shown with this file's own functions run together (the
+parking, the timer, the look at once, the replay, the opening and the direct delivery; `refund-timer-open.test.js` run
+on 0.152.1's file): a hold of one second against an opening that takes 2.5 s wrote FAIL for the payer's payment at
+1.0 s and SETTLE at 2.5 s — the payer was refunded and the adapter's own payment to the wallet succeeded. The same on
+the direct delivery to a wallet that has a channel. It has not been seen on a box; whether it ever happened on one is
+not known. In a journal it would read "watchdog: HTLC … for offline wallet expired — FAIL" followed, for the same
+hash within the next minute, by "sendToRouteV2 succeeded — preimage received, SETTLING inbound" (or the direct
+delivery's "preimage received -- SETTLING inbound").
+CAUSE: every payment that needs a new channel is parked with a refund timer (0.54.1) whose length is the wallet's own
+Payment holding choice — any number of milliseconds a wallet signs. When the timer ran out it looked at one thing,
+whether LND still owned the adapter's payment after the hard time limit (0.114.0), and otherwise failed the payer's
+payment back. Nothing told it that an opening, or the adapter's own payment, was under way; and the opening did not
+look, before its own payment, whether the payer's payment had been answered meanwhile. An opening can take about a
+minute at the most (25 s for the channel, 10 s for it to be active, 30 s for the payment). So a wallet that came back
+in the last seconds of its hold could cause it by accident, and a wallet that states a hold shorter than an opening
+takes caused it every time. What a provider lost each time: the payment less the opening fee, from its own side of
+the new channel, and the channel's mining fee. The JIT guard did not count it. The Lightning address rail has had the
+guard since 0.114.0 ("never cancel while the delivery is in flight"); this rail had none.
+NOW: (R1) the replay marks the parked record from the moment it starts an opening or a direct delivery until that part
+has ended, and a later turn of the replay leaves a marked record alone. (R2) A timer that runs out on a marked record
+writes nothing; it notes that the hold's time is over and looks again every 5 s. After that note nothing new is
+started for the payment, and a part that ends without an answer is failed back at the next look. A part whose payment
+LND still owns is the probe's, as before. (R3) Before the adapter opens and again before it pays, and before a direct
+delivery pays, an answer already written for the hash means nothing is paid and nothing is published. A payer's
+payment can stay held past the wallet's hold by the length of an opening that began before the hold ended.
+SHOWN BY THE SAME TEST ON 0.152.1's FILE, AND CLOSED BY R1: (1) a promise taken off the list while its opening ran —
+the poll's next turn failed the payer's payment back ("promise gone", FAIL at 5 s) and the opening still paid the
+wallet (SETTLE at 8 s). (2) A direct delivery slower than the poll's interval (5 s): every turn of the poll asked LND
+for the same payment again, three asks in 12 s in the test. What LND does with such a repeat was not read.
+PAYMENT HOLDING "OFF" (found the same day, changed in this release on the operator's word): the sheet says "A payment
+to you while the wallet is closed fails at once." Until 0.152.1 a payment that needs a new channel, on an invoice with
+an amount, was failed back for an OPEN wallet too (the parking's gate read a hold of 0 as "closed"); on an invoice
+without an amount a wallet set to Off and away was HELD, for this provider's own limit (a hold of 0 handed to the
+timer was read as "no choice"); and so was an opening broken off for such a wallet. Now a wallet set to Off that is
+awake — its link up and heard within the look at once's window — is parked for its opening only (15 s, and R2), and in
+every other case its payment is failed back at once.
+ALSO FOUND, NOT CHANGED: (1) the provider's own switch `LSPS2_OFFLINE_HOLD_ENABLED=false` still refuses every payment
+that needs a new channel on an invoice with an amount, an open wallet's too. (2) What LND does with an answer for a
+payment it no longer holds was not read; this file's own comments record such a write ending the interceptor's stream
+once, for 34 s.
+LIMITS KNOWN AT RELEASE: tested against stand-ins for LND and with a counted clock; at release no box had run it.

@@ -129,9 +129,9 @@ function partE() {
 // ── F. the variable flush: the whole set, before the channel is sized ──
 function partF() {
   const FLUSH = lift(/async function flushVariable\(promise, scidHex, paymentHashHex\) \{[\s\S]*?\n\}\n/, 'flushVariable');
-  const mk = (w) => new Function('SM', 'console', 'CONFIG', 'inFlightOpens', 'channelOpenFeeMsat', 'htlcInterceptor', 'promiseByPaymentHash', 'isPeerConnected', 'lndGet', 'OFFLINE_HOLD_ENABLED', 'OFFLINE_MIN_HEADROOM_BLOCKS',
+  const mk = (w) => new Function('SM', 'console', 'CONFIG', 'inFlightOpens', 'channelOpenFeeMsat', 'htlcInterceptor', 'promiseByPaymentHash', 'isPeerConnected', 'lndGet', 'OFFLINE_HOLD_ENABLED', 'OFFLINE_MIN_HEADROOM_BLOCKS', 'clientHoldCapMs',
     RULE + '\n' + FLUSH + '\n; return flushVariable;')(w.SM, w.console, { lsps2: { variable_ceiling_msat: sat(5000000) } }, w.inFlightOpens, () => 2000000n, w.htlcInterceptor, w.promiseByPaymentHash,
-    async () => { w.reached.push('the peer check'); return false; }, async () => ({ block_height: 900000 }), false, 6);
+    async () => { w.reached.push('the peer check'); return false; }, async () => ({ block_height: 900000 }), false, 6, () => 180000);   // 0.152.2: the flush reads the wallet's own hold choice
   const set = (parts) => { const m = new Map(); let sum = 0n; parts.forEach((p, i) => { m.set('900000:' + (i + 1), { incoming_circuit_key: ck(i + 1), msat: p.out, in_msat: p.in }); sum += p.out; }); return { mode: 'variable', client_pubkey: '02' + 'aa'.repeat(32), _shards: m, _shard_sum_msat: sum, _var_min_expiry: 900100, _var_min_autofail: 900090 }; };
   (async () => {
     let w = world(); let promise = set([{ out: 500000000n, in: 500000000n }, { out: 500000000n, in: 1000000n }]);
@@ -147,16 +147,18 @@ function partF() {
 // ── G. a held forward the adapter pays itself ──
 function partG() {
   const HELD = lift(/async function trampolineForwardHeld\(held, paymentHashHex, invSec\) \{[\s\S]*?\n\}\n/, 'trampolineForwardHeld');
-  const mk = (w) => new Function('SM', 'console', 'CONFIG', 'lndGet', 'sendToRouteV2Hard', 'routerClient', 'jitInflightPark', 'resolvedHtlcHashes',
+  const mk = (w) => new Function('SM', 'console', 'CONFIG', 'lndGet', 'sendToRouteV2Hard', 'routerClient', 'jitInflightPark', 'resolvedHtlcHashes', 'pendingHtlcsForOfflineWallets',
     RULE + '\n' + HELD + '\n; return trampolineForwardHeld;')(w.SM, w.console, { lsps2: { sendtoroute_timeout_ms: 1000 } }, async () => ({ block_height: 900000 }),
-    async (c, h, route) => { w.sent.push(route.total_amt_msat); return { status: 'FAILED', failure: { code: 'TEMPORARY_CHANNEL_FAILURE' } }; }, {}, () => {}, w.resolvedHtlcHashes);
+    async (c, h, route) => { w.sent.push(route.total_amt_msat); return { status: 'FAILED', failure: { code: 'TEMPORARY_CHANNEL_FAILURE' } }; }, {}, () => {}, w.resolvedHtlcHashes, w.parked);   // 0.152.2: the delivery pays only for the record parked under the hash
   const sec = { payment_secret: '11'.repeat(32) };
   (async () => {
-    let w = world();
-    let r = await mk(w)({ outgoing_scid_hex: 'aabb', client_pubkey: '02' + 'aa'.repeat(32), incoming_amount_msat: sat(1000), outgoing_amount_msat: sat(1000000) }, 'ef'.repeat(32), sec);
+    let w = world(); w.parked = new Map();
+    let h = { outgoing_scid_hex: 'aabb', client_pubkey: '02' + 'aa'.repeat(32), incoming_amount_msat: sat(1000), outgoing_amount_msat: sat(1000000) }; w.parked.set('ef'.repeat(32), h);
+    let r = await mk(w)(h, 'ef'.repeat(32), sec);
     check(r === false && w.sent.length === 0, 'G1 a held forward that arrived short is not paid on by the adapter');
-    w = world();
-    r = await mk(w)({ outgoing_scid_hex: 'aabb', client_pubkey: '02' + 'aa'.repeat(32), incoming_amount_msat: sat(1000000), outgoing_amount_msat: sat(1000000) }, 'ef'.repeat(32), sec);
+    w = world(); w.parked = new Map();
+    h = { outgoing_scid_hex: 'aabb', client_pubkey: '02' + 'aa'.repeat(32), incoming_amount_msat: sat(1000000), outgoing_amount_msat: sat(1000000) }; w.parked.set('ef'.repeat(32), h);
+    r = await mk(w)(h, 'ef'.repeat(32), sec);
     check(w.sent.length === 1 && w.sent[0] === sat(1000000), 'G2 one that arrived whole is paid on as before');
   })().catch((e) => { fails++; console.log('FAIL · G threw: ' + e.message); }).then(partH);
 }
