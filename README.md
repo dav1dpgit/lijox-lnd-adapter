@@ -274,7 +274,8 @@ through this provider. Receiving by offer is not in this release.
 **Being paid by a BOLT 12 offer while the wallet is closed (0.150.0).** Off unless the operator turns it on
 (`OFFERS_ON=1` in the `.env`). A wallet makes an offer — a code that can be paid again and again — and, ahead of
 time, a stock of payment hashes with one hidden payment route each; the secrets stay on the phone. A separate small
-program on the box, the offers helper (the repository `lijox-offers`), answers a payer's request with a normal
+program on the box, the offers helper (the repository `lijox-lnd-offers`, https://github.com/dav1dpgit/lijox-lnd-offers —
+its `docs/setup.md` has the setup of the helper and of the LND build it needs), answers a payer's request with a normal
 BOLT 12 invoice on the next unused hash. This adapter is only the link between the two (`offers-link.js`): five
 methods inside the Lightning connection (`lijox.offer_put`, `lijox.offer_entries`, `lijox.offer_issued`,
 `lijox.offer_drop`, `lijox.offer_invoice`), each passed to the helper's port on the box under the CALLER's own key,
