@@ -54,6 +54,7 @@ function build(endpoint, caPem, caPath) {
   const body = [
     'let realChannelScids = null;',
     lift('lndRestTls'), lift('lndRestPort'), lift('lndRequestRaw'), lift('lndRequest'), lift('lndGetOk'),
+    'const JIT_ACTIVE_STEP_MS = 100;', lift('jitActiveWaitMs'), lift('jitActiveFirst'),   // 0.152.1: findChannelScid's answers go through the wait for an active channel
     lift('findChannelScid'), lift('refreshRealChannelScids'),
     'return { lndRestTls, lndRestPort, lndRequest, lndGetOk, findChannelScid, refreshRealChannelScids, scids: () => realChannelScids };',
   ].join('\n');
@@ -97,7 +98,7 @@ const settle = (p, ms) => Promise.race([p.then((v) => ({ v }), (e) => ({ e })), 
   const display = Buffer.from(wire).reverse().toString('hex');
   const CP = { funding_txid_bytes: wire, output_index: 1 };
   const LIST = JSON.stringify({ channels: [
-    { channel_point: display + ':1', chan_id: '0', alias_scids: ['17592186044416001'], peer_scid_alias: '17592186044416777' },
+    { channel_point: display + ':1', chan_id: '0', alias_scids: ['17592186044416001'], peer_scid_alias: '17592186044416777', active: true },   // 0.152.1: as LND lists a channel that can carry a payment
     { channel_point: 'ff'.repeat(32) + ':0', chan_id: '871234567890', alias_scids: [] },
   ] });
   let mode = 'ok', lastMacaroon = '';

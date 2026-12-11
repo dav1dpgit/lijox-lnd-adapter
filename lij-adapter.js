@@ -2068,6 +2068,7 @@ const CONFIG = {
     reconnect_poll_secs:        parseInt(process.env.LSPS2_RECONNECT_POLL_SECS    || '5',     10),
     openchannel_timeout_ms:     parseInt(process.env.LSPS2_OPENCHANNEL_TIMEOUT_MS || '25000', 10),
     sendtoroute_timeout_ms:     parseInt(process.env.LSPS2_SENDTOROUTE_TIMEOUT_MS || '25000', 10),
+    active_wait_ms:             parseInt(process.env.LSPS2_ACTIVE_WAIT_MS         || '10000', 10),   // 0.152.1: the longest a new channel is waited for to become active before the adapter pays over it (0: no wait)
   },
   // 0.66.0 (S43, DP): the fee policy of every channel this LSP opens to a
   // wallet — set IN the open (LND OpenChannelRequest fields 21–24) and kept
@@ -5788,6 +5789,48 @@ async function openChannelAndForward(req, promise, scidHex, paymentHashHex) {
   };
 }
 
+// ── 0.152.1 (S76 Thu 2026-12-10 — the operator's test that day on his second node: a payment on a wallet's offer opened
+// a 30,800-sat channel, the adapter's own payment over it left in the same second, and LND refused it. The journal:
+// "sendToRouteV2 did not succeed: status=FAILED failure_code=15"; LND's own line of that moment: "[ERR] HSWC: Link
+// 16000000:0:22 is not available to forward". The channel was abandoned, nothing was published; the payer's four
+// further tries met the one-open-for-one-promise rule. His words: "Yes, repair the two defects A & B. Go ahead and get
+// it fully done."): THE NEW CHANNEL MUST BE ABLE TO CARRY A PAYMENT BEFORE THE ADAPTER PAYS OVER IT.
+// findChannelScid answered as soon as LND listed the channel with its number. LND lists a zero-conf channel before the
+// wallet's "channel ready" has arrived, and until then the channel's link carries no payment: LND answers its own
+// payment TEMPORARY_CHANNEL_FAILURE (15; htlcswitch/switch.go, getLocalLink). The field `active` of the same list IS
+// that test (rpcserver.go: the wallet is a connected peer and link.EligibleToForward()).
+// Now: a channel that is listed with its number and NOT active is read again every JIT_ACTIVE_STEP_MS until LND lists
+// it active, for LSPS2_ACTIVE_WAIT_MS at the most (10 s; 0: no wait — the adapter as it was before 0.152.1). Limits:
+//   1. THE ANSWER IS THE ANSWER OF BEFORE — the number findChannelScid found, in every case: active, the wait run out,
+//      the channel gone from the list, a list that cannot be read. The payment that follows is LND's to take or to
+//      refuse, as before; nothing is decided here.
+//   2. ONLY "LISTED AND NOT ACTIVE" WAITS. A channel that is active at the first look is not read a second time.
+//   3. Nothing is opened, paid, failed or written here; the one thing read is LND's channel list.
+const JIT_ACTIVE_STEP_MS = 100;
+function jitActiveWaitMs() {
+  const v = Number(CONFIG.lsps2 && CONFIG.lsps2.active_wait_ms);
+  return (Number.isFinite(v) && v >= 0) ? Math.min(v, 30000) : 10000;
+}
+async function jitActiveFirst(fundingOutpoint, ch, queryChannels, scid) {
+  if (ch && ch.active === true) return scid;
+  const waitMs = jitActiveWaitMs();
+  if (!(waitMs > 0)) return scid;
+  const short = String(fundingOutpoint).slice(0, 12) + '…' + String(fundingOutpoint).slice(-2);
+  const t0 = Date.now(); let looks = 0;
+  while (Date.now() - t0 < waitMs) {
+    await new Promise((r) => setTimeout(r, JIT_ACTIVE_STEP_MS));
+    looks++;
+    let now;
+    try { now = (await queryChannels()).find((c) => c && c.channel_point === fundingOutpoint); }
+    catch (e) { continue; }   // a list that could not be read is read again at the next step
+    if (!now) { console.warn(`[LSPS2] the new channel ${short} is no longer in LND's list after ${Date.now() - t0} ms — nothing more is waited for`); return scid; }
+    if (now.active === true) { console.log(`[LSPS2] the new channel ${short} is active after ${Date.now() - t0} ms (${looks} look(s)) — the payment over it goes now`); return scid; }
+  }
+  console.warn(`[LSPS2] the new channel ${short} is still not active after ${waitMs} ms (${looks} look(s)) — the payment over it goes all the same; LND refuses it while the channel cannot carry one`);
+  return scid;
+}
+// ── end of the wait for an active channel
+
 // v0.18: locate the SCID of a newly-opened channel by funding outpoint.
 // For zero-conf channels, prefer alias_scids[0] over the placeholder
 // confirmed_scid. Uses /v1/listchannels REST endpoint.
@@ -5828,9 +5871,9 @@ async function findChannelScid(peerPubkeyHex, channelPoint) {
         // For zero-conf channels, prefer alias_scids[0] (the alias LND assigned).
         if (Array.isArray(ch.alias_scids) && ch.alias_scids.length > 0) {
           if (attempt > 0) console.log(`[LSPS2] findChannelScid: alias ready after ${attempt} retr${attempt === 1 ? 'y' : 'ies'} (~${attempt * scidDelayMs}ms)`);
-          return String(ch.alias_scids[0]);
+          return jitActiveFirst(fundingOutpoint, ch, queryChannels, String(ch.alias_scids[0]));   // 0.152.1: the same number, once the channel can carry a payment
         }
-        if (ch.chan_id && ch.chan_id !== '0') return String(ch.chan_id);
+        if (ch.chan_id && ch.chan_id !== '0') return jitActiveFirst(fundingOutpoint, ch, queryChannels, String(ch.chan_id));   // 0.152.1
         // matched the channel but no usable SCID yet -- fall through and retry
       }
     }

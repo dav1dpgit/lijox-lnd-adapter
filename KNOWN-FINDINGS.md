@@ -1431,3 +1431,27 @@ had not yet held a payment on a box. A payer and a payee at this same provider s
 notes the held payment for the payee and lets it go when the payee's channel is active. "Send it now" is believed by
 the path key it arrives with (only the route this box's helper made for that payment arrives with it); the messages
 carry no signature of their own, as the async payments rule has none.
+
+**0.152.1.** The new channel must be able to carry a payment before the adapter pays over it. FOUND on LiJ-Node-2,
+2026-12-10, in the operator's test of a payment on a wallet's offer that opens a new channel (30,000 sats, opening fee
+24,200): the channel was opened, the adapter's own payment over it left in the same second, and LND refused it — the
+journal "sendToRouteV2 did not succeed: status=FAILED failure_code=15", LND's own line of that moment "[ERR] HSWC: Link
+16000000:0:22 is not available to forward". The channel's funding was held, so the channel was abandoned and nothing
+was published; no chain fee was paid. The payer's wallet tried the same invoice four more times and each try met the
+rule of one channel open for one promise (0.55.0). A second payment nine minutes later, on a new invoice, went through:
+there LND listed the channel's alias one read (500 ms) later and the channel was active by then.
+CAUSE: `findChannelScid` answered as soon as LND listed the channel with its number. LND lists a zero-conf channel
+before the wallet's "channel ready" has arrived, and until then the channel's link carries no payment (LND answers its
+own payment TEMPORARY_CHANNEL_FAILURE, 15). Every channel opened for a payment went through this function, so the
+defect is as old as the opening itself; how often it struck before is not known — the journal line names the code and
+not its cause.
+NOW: a channel that is listed with its number and not active is read again every 100 ms until LND lists it active (the
+field `active` of the same list: the wallet is a connected peer and the channel's link can carry a payment), for
+`LSPS2_ACTIVE_WAIT_MS` at the most (10 s; 0 = no wait, the adapter as before). The number answered is the number of
+before in every case — active, the wait run out, the channel gone from the list, a list that cannot be read — and the
+payment that follows is LND's to take or to refuse, as before. Nothing is opened, paid, failed or written by the wait.
+ALSO FOUND, NOT CHANGED: the journal prints a refusal's code as a number when it is not one of the four codes this
+repository's copy of LND's list names (`router.proto`), and never says which node refused (`failure_source_index`).
+LIMIT KNOWN AT RELEASE: the wait was tested against a stand-in for LND's list; at release it had not yet waited on a
+box. After a failed open the invoice of that promise still cannot be paid (one open for one promise stands); a payer's
+wallet that asks the offer for a new invoice gets a new promise.

@@ -1,6 +1,6 @@
 # LIJOX Adapter
 
-**Status: 0.152.0 (2026-12-10). Runs live on the author's two LND nodes and, since 2026-11-19, on an independent operator's Start9 node. No third-party audit.** Every release is an annotated git tag with each file's sha256 in `RELEASES.md`; the author's two nodes deploy a tag's files and compare their hashes to that table. `KNOWN-FINDINGS.md` records defects found in the field, with dates. `MACAROON.md` is the least-privilege LND macaroon recipe the adapter needs. This repository starts from a clean first commit; the private development history is not published.
+**Status: 0.152.1 (2026-12-10). Runs live on the author's two LND nodes and, since 2026-11-19, on an independent operator's Start9 node. No third-party audit.** Every release is an annotated git tag with each file's sha256 in `RELEASES.md`; the author's two nodes deploy a tag's files and compare their hashes to that table. `KNOWN-FINDINGS.md` records defects found in the field, with dates. `MACAROON.md` is the least-privilege LND macaroon recipe the adapter needs. This repository starts from a clean first commit; the private development history is not published.
 
 The standard the adapter implements is at [dav1dpgit/LIJOX](https://github.com/dav1dpgit/LIJOX); the wallet at [dav1dpgit/lightninginajar](https://github.com/dav1dpgit/lightninginajar).
 
@@ -64,7 +64,7 @@ WHAT YOU NEED BEFORE STARTING
 1. GET THE CODE — pinned to a release, verified
        git clone https://github.com/dav1dpgit/lijox-lnd-adapter && cd lijox-lnd-adapter
        git fetch --tags
-       git checkout v0.152.0         # the newest tag — the last row of RELEASES.md
+       git checkout v0.152.1         # the newest tag — the last row of RELEASES.md
    Verify integrity against that row (since 0.57.0 every row lists
    each file's own sha256; a file the row calls unchanged keeps the
    hash of the last row that named it):
@@ -162,6 +162,17 @@ WHAT YOU NEED BEFORE STARTING
      poll's still reads "back online — …"). Nothing to set. A poll
      interval of 75 s or more leaves no window: the poll alone, as
      before.
+   - The new channel must be active before its payment (0.152.1):
+     after a channel is opened for a payment, the adapter pays over
+     it only once LND lists the channel active (the wallet's "channel
+     ready" has arrived). Before, its payment went as soon as LND
+     listed the channel's number; when that was too early LND refused
+     its own payment (code 15, "Link … is not available to forward"),
+     the channel was abandoned and that invoice could not be paid
+     again. The list is read every 100 ms, for LSPS2_ACTIVE_WAIT_MS
+     (10 s) at the most; past it the payment goes all the same. The
+     journal reads "the new channel … is active after N ms" when it
+     waited. 0 = no wait.
    - Wallet trusts LSP (0.124.0): for a wallet that announces it
      (init feature bit 261 — LiJ engine v363+), a JIT channel's
      funding transaction is built and signed from your LND wallet but
