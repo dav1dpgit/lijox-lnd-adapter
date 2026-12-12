@@ -41,7 +41,7 @@ grep -n "image:.*lnd" ~/umbrel/app-data/lightning/docker-compose.yml
    that version has to be published first; tell the publisher.
 2. Pull the image.
 ```
-sudo docker pull ghcr.io/dav1dpgit/lnd-terminus:v0.21.8-beta@sha256:467e29656f9133dc196c87bcbcdd4c555bb00485063a58037c3de0f0ce904df3
+sudo docker pull ghcr.io/dav1dpgit/lnd-terminus:v0.21.8-beta-3@sha256:eb4872adff94b2078347cea6bd73a7df9dc278ec318c6a3b25ba60e1ba558208
 ```
 3. Stop the Lightning app.
 ```
@@ -53,7 +53,7 @@ sudo cp -p ~/umbrel/app-data/lightning/docker-compose.yml ~/umbrel/app-data/ligh
 ```
 5. Change the LND line.
 ```
-sudo sed -i 's|lightninglabs/lnd:v0.21.8-beta@sha256:[0-9a-f]*|ghcr.io/dav1dpgit/lnd-terminus:v0.21.8-beta@sha256:467e29656f9133dc196c87bcbcdd4c555bb00485063a58037c3de0f0ce904df3|' ~/umbrel/app-data/lightning/docker-compose.yml
+sudo sed -i 's|lightninglabs/lnd:v0.21.8-beta@sha256:[0-9a-f]*|ghcr.io/dav1dpgit/lnd-terminus:v0.21.8-beta-3@sha256:eb4872adff94b2078347cea6bd73a7df9dc278ec318c6a3b25ba60e1ba558208|' ~/umbrel/app-data/lightning/docker-compose.yml
 ```
 6. Check: exactly one line differs — the old one names `lightninglabs/lnd`, the new one `lnd-terminus`. No line
    printed means nothing was changed: go back to step 1.
@@ -71,7 +71,7 @@ umbreld client apps.restart.mutate --appId lightning
 ```
 umbreld client apps.restart.mutate --appId lightning
 ```
-9. After two minutes, check. lnd's `version` is `0.21.8-beta` and its `commit_hash` is `f3ed44e71a2d62867570a59ea838187a7bb68676`, and both features are listed.
+9. After two minutes, check. lnd's `version` is `0.21.8-beta` and its `commit_hash` is `20554ff617fdb510f67a1f8aba5994db5cc3fa88`, and both features are listed.
 ```
 sudo docker exec lightning_lnd_1 lncli version
 ```
@@ -194,6 +194,16 @@ curl -s https://lij-worker.dp-a95.workers.dev/lsps | python3 -m json.tool | grep
 
 - **Do not update the Lightning app until LND (Terminus) for that version is published.** The app's update puts stock
   LND back — nothing is lost, and LiJ wallets stop taking new channels until you do steps 2–6 again with the new image.
+- **A newer build of LND (Terminus) for the same LND version.** This page names the newest: the third build of
+  0.21.8. The second build hands the two async payments messages to the offers helper; the third forwards a payment
+  held for a closed payee when it is let go while the paying wallet is closed (the README's "Paying — the hold" needs
+  both). To move to it from an earlier build: pull the image (step 2), stop the app (step 3), copy
+  `docker-compose.yml` to a backup named for the day, run the command below, check with `diff` that exactly one line
+  differs, start the app once, and check `lncli version` (step 9). The LND version is the same, so LND's data does
+  not change and the backup is the way back.
+```
+sudo sed -i 's|ghcr.io/dav1dpgit/lnd-terminus:v0.21.8-beta[-0-9]*@sha256:[0-9a-f]*|ghcr.io/dav1dpgit/lnd-terminus:v0.21.8-beta-3@sha256:eb4872adff94b2078347cea6bd73a7df9dc278ec318c6a3b25ba60e1ba558208|' ~/umbrel/app-data/lightning/docker-compose.yml
+```
 - **The adapter:** in `~/lij-adapter`, the README's update note (step 8) — fetch the tags, check out the new tag,
   compare the hashes with its row in `RELEASES.md` — then `sudo systemctl restart lijox-adapter`. The journal's
   banner names the version.

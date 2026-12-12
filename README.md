@@ -354,7 +354,11 @@ and no node further on has anything locked while the payee is away. The provider
 holding. The Console's card "Held for a closed payee" shows the settings, what is held, how the last holds ended and
 the helper's own numbers; it has no button. Both parts need an LND that hands the two async messages (onion message
 fields 72 and 74) to its subscribers: LND (Terminus) from its second build (`v0.21.8-beta-terminus-2`); LND 0.21.8 as
-released refuses a final field with an even number it does not know.
+released refuses a final field with an even number it does not know. The hold needs one thing more of LND when the
+paying wallet is closed at the moment the payment is let go: LND as released, and LND (Terminus) before its third
+build, refuse such a payment there, because the paying wallet's channel is offline, and it goes back to the payer.
+LND (Terminus) forwards it from its third build (`v0.21.8-beta-terminus-3`), as long as the paying wallet's channel
+is open.
 
 **The write word (0.148.0).** A wallet may send, beside the signature, a write word `ww` (32 bytes, hex) that it
 makes by a hash from its 12 words for this holder alone. The first put that is taken as the newest and carries a
