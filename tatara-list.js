@@ -123,15 +123,23 @@ function createList(opts) {
     else if (route === 'channel') { if (!(S.channel_pools && Array.isArray(S.channel_sizes) && S.channel_sizes.includes(size))) return { ok: false, reason: 'route_not_offered' }; }   // 0.103.0: the channel route
     else return { ok: false, reason: 'route_not_offered' };
     const q = st.queues[qkey(route, size)] || (st.queues[qkey(route, size)] = []);
-    if (Object.values(st.seats).some((x) => x.owner === owner && x.size === size && x.route === route && x.state !== 'removed')) return { ok: false, reason: 'already_seated' };
-    if (Object.values(st.seats).some((x) => x.seat_pk === seatPk && x.state !== 'removed')) return { ok: false, reason: 'seat_key_used' };
+    // 0.154.0 (S78; DP 2026-12-13: "The provider did not take the seat: Already seated." on a wallet that showed no coin
+    // in any pool): THE SAME WALLET ASKS AGAIN FOR A SEAT IT HOLDS. A wallet whose own record of its seat is gone (its
+    // state came back from an older copy) can neither check in nor leave, and was refused here until the list dropped
+    // the seat days later. A seat that only WAITS is given up for the new one — what the wallet itself does with leave()
+    // and seat() while it has the record; the new seat goes to the end of the line. A seat in a start or in a pool is
+    // never touched: that request is refused as before.
+    const mine = Object.values(st.seats).find((x) => x.owner === owner && x.size === size && x.route === route && x.state !== 'removed');
+    if (mine && mine.state !== 'waiting') return { ok: false, reason: 'already_seated' };
+    if (Object.values(st.seats).some((x) => x.seat_pk === seatPk && x.state !== 'removed' && !(mine && x.id === mine.id))) return { ok: false, reason: 'seat_key_used' };
+    if (mine) { removeSeat(mine.id, null); log(`[Tatara] seat ${String(mine.id).slice(0, 8)} (${size} sats, ${route}) given up for a new seat of the same wallet`); }
     if (q.length >= S.max_list_per_size) return { ok: false, reason: 'list_full' };
     const id = newId();
     st.seats[id] = { id, owner, size, route, seat_pk: seatPk, wake, week, joined_at: nowS(), last_checkin: nowS(), paused: false, missed: 0, state: 'waiting', attempt_id: null, notices: [],
       public_ok: publicOk === true, fee_cap_milli: Number.isSafeInteger(feeCap) && feeCap > 0 ? feeCap : null, room_hold: false };   // 0.106.0: the seat's "public pools" switch; its fee cap (thousandths of a sat/vB — the phone's own limit) for a hosted room's rate
     q.push(id);
     persist();
-    return { ok: true, seat_id: id };
+    return mine ? { ok: true, seat_id: id, replaced: true } : { ok: true, seat_id: id };
   }
 
   /// The public count for a seat's queue (§4.3): joined (unpaused waiting seats in its group or ahead), online now, the

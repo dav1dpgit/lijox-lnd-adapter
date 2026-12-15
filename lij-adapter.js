@@ -1954,7 +1954,7 @@ const CONFIG = {
   lease: {
     enabled:       (process.env.LEASE_ENABLE  || 'false').toLowerCase() === 'true',
     dry_run:       (process.env.LEASE_DRY_RUN || 'true').toLowerCase() !== 'false',
-    days:          parseFloat(process.env.LEASE_DAYS || '60'),
+    days:          parseFloat(process.env.LEASE_DAYS || '180'),   // 0.154.0: 180 days (it was 60) — the operator, 2026-12-14: "let's update channel leases to 180 days"
     cycle_minutes: parseFloat(process.env.LEASE_CYCLE_MINUTES || '60'),
     exclude:       (process.env.LEASE_EXCLUDE_CHANPOINTS || '')
                      .split(',').map(s => s.trim()).filter(Boolean),
@@ -2274,6 +2274,16 @@ if (process.argv.includes('--tower-drill')) {
   require('fs').mkdirSync(dir, { recursive: true });
   require('fs').writeFileSync(file, who + '\n', { mode: 0o600 });
   console.log('\nDrill request written: ' + file + '\nThe running adapter reads it within a minute. It sends ' + (Number(process.env.TOWER_DRILL_SATS) || 20000) + ' sats of this box through two on-chain transactions and gets them back less the two fees.\nFollow it in the journal (lines marked [TOWER-DRILL]) or on the Console\'s Tower card.\n');
+  process.exit(0);
+}
+// 0.154.0 (the operator, 2026-12-14: "all open channels get a new start"; 2026-12-15 "Yes" to a command run on each
+// box): `node lij-adapter.js --lease-new-start` asks the RUNNING adapter to count every channel's silence from now. It
+// only writes the request (DATA_DIR/lease-new-start-request) and exits; the running adapter reads it within half a
+// minute, copies lease-state.json first, and the journal says what it did (lines marked [LEASE]). Never a Console
+// button: the lease closes channels by force.
+if (process.argv.includes('--lease-new-start')) {
+  const file = require('./lease-new-start').writeRequest(DATA_DIR, Date.now());
+  console.log('\nNew-start request written: ' + file + '\nThe running adapter reads it within half a minute (a stopped adapter reads it when it starts). It first copies lease-state.json beside itself,\nthen counts every channel\'s silence from that moment and takes away any per-channel term shorter than this box\'s ' + (parseFloat(process.env.LEASE_DAYS || '180')) + ' days. It closes nothing and pays nothing.\nFollow it in the journal: the line starts with [LEASE] new start.\n');
   process.exit(0);
 }
 // 0.137.0: `node lij-adapter.js --form-counts [days]` prints what form-counts.js has counted (30 days unless a number
@@ -8059,6 +8069,25 @@ function leaseLog(entry) {
 function leaseTtlDays(rec) {
   return (rec && typeof rec.ttl_days === 'number' && rec.ttl_days > 0) ? rec.ttl_days : CONFIG.lease.days;
 }
+// 0.154.0: THE LEASE'S NEW START (lease-new-start.js). A request written on the box is taken once; the state file is
+// copied first; a copy that cannot be made stops the change (nothing is changed without the copy); then every record's
+// silence counts from now, a per-channel term shorter than the box's own is taken away, and the records are written.
+// Nothing here closes a channel, asks LND anything or pays anything.
+function leaseNewStartLook() {
+  try {
+    const NS = require('./lease-new-start');
+    const rq = NS.takeRequest(DATA_DIR);
+    if (!rq) return;
+    const now = Date.now();
+    let bak = '';
+    try { bak = NS.backup(CONFIG.lease.state_path, now); }
+    catch (e) { console.error(`[LEASE] new start NOT done: the copy of ${CONFIG.lease.state_path} could not be made (${e.message}) — nothing was changed; run the command again`); leaseLog({ event: 'new_start_refused', why: 'no copy: ' + e.message }); return; }
+    const r = NS.apply(leaseState, now, CONFIG.lease.days);
+    leaseSaveState();
+    for (const row of r.rows) leaseLog(Object.assign({ event: 'new_start' }, row));
+    console.log(`[LEASE] new start: ${r.channels} channel record(s) — silence is counted from now, so none can be closed for silence before ${CONFIG.lease.days} days have passed (${new Date(now + CONFIG.lease.days * 86400000).toISOString().slice(0, 10)}); ${r.terms_removed} per-channel term(s) shorter than ${CONFIG.lease.days} days taken away, ${r.terms_kept} longer kept; ${r.warnings_cleared} "warned once" mark(s) cleared · asked on the box ${rq.asked_ms ? new Date(rq.asked_ms).toISOString() : 'at a time not written'} · the copy before the change: ${bak || 'none (there was no state file yet)'}${CONFIG.lease.enabled ? (CONFIG.lease.dry_run ? ' · the lease is on in DRY RUN (it closes nothing)' : ' · the lease is ON') : ' · the lease is dormant (LEASE_ENABLE is not true)'}`);
+  } catch (e) { console.error(`[LEASE] new start failed: ${e.message}`); }
+}
 
 // ── 0.70.0 (S44, DP GO — Piece B): RECOVER-CLOSE ─────────────────────────────
 // A wallet that comes back with ONLY its 12 words has no channel state, so it
@@ -10786,6 +10815,9 @@ async function main() {
   // existing channel at last_seen=now — grace by construction: nothing
   // can be past-ttl until a full ttl elapses from this moment.
   leaseLoadState();
+  // 0.154.0: the new start asked for on the box (`--lease-new-start`) — looked for at start and every 20 s, lease enabled or not
+  leaseNewStartLook();
+  setInterval(leaseNewStartLook, 20000).unref();
   if (CONFIG.lease.enabled) {
     leaseCycle().catch(e => console.error(`[Lease] first cycle failed: ${e.message}`));
     leaseTimer = setInterval(() => {

@@ -70,7 +70,12 @@ const bodies = (r) => (r.body.notices || []).map((x) => JSON.parse(x.body));
   // D2 — ring-signed seats (signatures by joinstr v2's sign_tagged)
   const a = await ringSeat('a');
   check(a.code === 200 && /^[0-9a-f]{32}$/.test(a.body.seat_id), 'D2 a ring-signed seat: taken (one of 3 Mix-on wallets, never which)');
-  check((await ringSeat('b')).body.reason === 'already_seated', 'D2 the same wallet again in the same size (the same key image): refused');
+  // 0.154.0: the same wallet again (the same key image) — its waiting seat is given up for the new one; still one seat
+  const b2 = await ringSeat('b');
+  check(b2.code === 200 && b2.body.replaced === true && b2.body.seat_id !== a.body.seat_id, 'D2 the same wallet again in the same size (the same key image): its waiting seat is given up for the new one');
+  const a2 = await ringSeat('a');   // and once more with its first seat key: that is the wallet's seat from here
+  check(a2.code === 200 && a2.body.replaced === true, 'D2 and again with the first seat key: taken, the seat before it given up');
+  a.body.seat_id = a2.body.seat_id;
   const c = await ringSeat('c');
   check(c.code === 200, 'D2 the same wallet in another size: taken');
   const d = await ringSeat('d'), f = await ringSeat('f');

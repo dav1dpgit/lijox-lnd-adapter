@@ -1520,3 +1520,27 @@ of tries stands with the sweep's name.
 LIMITS KNOWN AT RELEASE: tested against stand-ins for LND; at release no box had closed one channel this way. What LND
 does when asked to close by force a channel whose cooperative close is under way was not run (the wallet publishes its
 own transaction ten minutes after its request when the provider's close has not appeared).
+
+**0.154.0.** The lease is 180 days with a new start asked for on the box; a waiting Mix seat asked for again.
+THE LEASE (the operator, 2026-12-14: "let's update channel leases to 180 days, all open channels get a new start";
+2026-12-15 "Yes" to the default and to a command on each box): `LEASE_DAYS` left out now means 180 days; it meant 60. A
+box that sets the number keeps it. THE NEW START is `node lij-adapter.js --lease-new-start`: the command writes a
+request file in the data folder and exits; the running adapter takes it once, within half a minute or at its next
+start, copies `lease-state.json` first (no copy, no change), sets every record's last contact to that moment, takes
+away a per-channel term shorter than the box's own, clears the "warned once" mark so the one warning can go out again,
+and writes one journal line and one row a channel in the lease's log. It is not on the Console: the lease closes
+channels by force, and the Console only receives information. `lease-new-start.test.js` runs the adapter's own lease
+cycle before and after: a channel silent 400 days is closed without a new start and not closed after one; 181 days
+after it, it is.
+KNOWN EFFECTS: (1) the lease's clock IS the last contact (`last_seen_ms`), so after a new start the Console's lease
+column shows the new start as every channel's last contact, source "new start" — the real last contact before it is
+in the lease's log (`new_start` rows) and in the copy. (2) A provider's coins in the channel of a wallet that never
+comes back stay there three times as long as on the 60-day term. (3) The command and the adapter must read the same
+settings: the command is run in the adapter's folder, by the adapter's user; a request written to another data folder
+is never read, and no journal line appears.
+MIX (the operator, 2026-12-13: "The provider did not take the seat: Already seated." on a wallet that showed no coin in
+any pool): READ — the wallet's own record of its seat was gone (its state came back from an older copy), so it could
+neither check in nor leave, and `seat()` refused it until the list dropped the seat days later. NOW a seat that only
+waits is given up for the new one, which goes to the end of the line; a seat in a start or in a pool is refused as
+before (`tatara-list.test.js` L1, `tatara-doors.test.js` D2).
+LIMITS KNOWN AT RELEASE: tested against stand-ins; at release no box had run a new start.

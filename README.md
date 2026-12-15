@@ -1,6 +1,6 @@
 # LIJOX Adapter
 
-**Status: 0.153.0 (2026-12-14). Runs live on the author's two LND nodes and, since 2026-11-19, on an independent operator's Start9 node. No third-party audit.** Every release is an annotated git tag with each file's sha256 in `RELEASES.md`; the author's two nodes deploy a tag's files and compare their hashes to that table. `KNOWN-FINDINGS.md` records defects found in the field, with dates. `MACAROON.md` is the least-privilege LND macaroon recipe the adapter needs. This repository starts from a clean first commit; the private development history is not published.
+**Status: 0.154.0 (2026-12-15). Runs live on the author's two LND nodes and, since 2026-11-19, on an independent operator's Start9 node. No third-party audit.** Every release is an annotated git tag with each file's sha256 in `RELEASES.md`; the author's two nodes deploy a tag's files and compare their hashes to that table. `KNOWN-FINDINGS.md` records defects found in the field, with dates. `MACAROON.md` is the least-privilege LND macaroon recipe the adapter needs. This repository starts from a clean first commit; the private development history is not published.
 
 The standard the adapter implements is at [dav1dpgit/LIJOX](https://github.com/dav1dpgit/LIJOX); the wallet at [dav1dpgit/lightninginajar](https://github.com/dav1dpgit/lightninginajar).
 
@@ -64,7 +64,7 @@ WHAT YOU NEED BEFORE STARTING
 1. GET THE CODE — pinned to a release, verified
        git clone https://github.com/dav1dpgit/lijox-lnd-adapter && cd lijox-lnd-adapter
        git fetch --tags
-       git checkout v0.153.0         # the newest tag — the last row of RELEASES.md
+       git checkout v0.154.0         # the newest tag — the last row of RELEASES.md
    Verify integrity against that row (since 0.57.0 every row lists
    each file's own sha256; a file the row calls unchanged keeps the
    hash of the last row that named it):
@@ -214,6 +214,29 @@ WHAT YOU NEED BEFORE STARTING
      the transaction that made the coin (a dash when its list has no
      such transaction). It showed the count of tries; the count now
      stands with the sweep's name.
+   - The lease is 180 days (0.154.0): the days a wallet's channel may
+     go unheard-from before this box closes it (`LEASE_DAYS`) are 180
+     when the setting is left out; they were 60. A box that sets
+     `LEASE_DAYS` itself keeps its own number. The lease still does
+     nothing unless `LEASE_ENABLE=true`.
+   - The lease's new start (0.154.0): a command on the box,
+         node lij-adapter.js --lease-new-start
+     asks the RUNNING adapter to count every channel's silence from
+     now. The adapter reads the request within half a minute, copies
+     `lease-state.json` beside itself first, takes away any
+     per-channel term shorter than the box's own (a longer one is
+     kept), clears the "warned once" mark, and writes one journal
+     line starting `[LEASE] new start`. It closes nothing and pays
+     nothing. The Console has no button for it. After a new start the
+     Console's lease column shows that moment as each channel's last
+     contact, with the source "new start".
+   - Mix, a seat asked for again (0.154.0): a wallet that asks for a
+     seat of a size and route it already WAITS in is given a new seat
+     at the end of the line, and its waiting seat is given up (the
+     answer carries `replaced: true`). It was refused with
+     `already_seated`, which locked out a wallet that had lost its
+     own record of the seat. A seat in a start or in a pool is never
+     touched: that request is refused as before.
    - Wallet trusts LSP (0.124.0): for a wallet that announces it
      (init feature bit 261 — LiJ engine v363+), a JIT channel's
      funding transaction is built and signed from your LND wallet but

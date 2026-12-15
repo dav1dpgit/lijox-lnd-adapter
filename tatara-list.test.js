@@ -21,8 +21,16 @@ const everyone = (L, ids) => ids.map((id) => L.checkin(id));
 {
   const { L } = mk({ max_list_per_size: 3 });
   check(L.seat({ owner: 'a', size: 70000, seatPk: 'k1' }).reason === 'size_not_offered', 'L1 a size not offered: refused');
-  check(L.seat({ owner: 'a', size: 50000, seatPk: 'k1' }).ok && L.seat({ owner: 'a', size: 50000, seatPk: 'k2' }).reason === 'already_seated', 'L1 one seat per wallet per size');
-  check(L.seat({ owner: 'b', size: 50000, seatPk: 'k1' }).reason === 'seat_key_used', 'L1 a seat key used twice: refused');
+  // 0.154.0: one seat per wallet per size still — a seat that only WAITS is given up for the new one of the same wallet
+  // (a wallet whose own record of its seat is gone could neither check in nor leave, and was refused for days)
+  const s1 = L.seat({ owner: 'a', size: 50000, seatPk: 'k1' }), s2 = L.seat({ owner: 'a', size: 50000, seatPk: 'k2' });
+  check(s1.ok && !s1.replaced && s2.ok && s2.replaced === true && s2.seat_id !== s1.seat_id && L.checkin(s1.seat_id).reason === 'no_such_seat' && L.checkin(s2.seat_id).state === 'waiting' && Object.values(L.state().seats).filter((x) => x.owner === 'a' && x.size === 50000).length === 1,
+    'L1 one seat per wallet per size: the same wallet again — its waiting seat is given up, the new one is its seat');
+  const s3 = L.seat({ owner: 'a', size: 50000, seatPk: 'k2' });
+  check(s3.ok && s3.replaced === true && L.checkin(s2.seat_id).reason === 'no_such_seat', 'L1 the same request again (the same seat key): the same wallet\'s seat, made new');
+  check(L.seat({ owner: 'b', size: 50000, seatPk: 'k2' }).reason === 'seat_key_used', 'L1 a seat key used twice: refused');
+  for (const stt of ['starting', 'in_attempt']) { L.state().seats[s3.seat_id].state = stt; check(L.seat({ owner: 'a', size: 50000, seatPk: 'k9' }).reason === 'already_seated' && !!L.state().seats[s3.seat_id], 'L1 a seat that is ' + stt + ' is never given up: refused as before'); }
+  L.state().seats[s3.seat_id].state = 'waiting';
   L.seat({ owner: 'b', size: 50000, seatPk: 'k3' }); L.seat({ owner: 'c', size: 50000, seatPk: 'k4' });
   check(L.seat({ owner: 'd', size: 50000, seatPk: 'k5' }).reason === 'list_full', 'L1 the list length cap holds');
   check(L.seat({ owner: 'a', size: 100000, seatPk: 'k6' }).ok, 'L1 the same wallet may wait in another size');
