@@ -7719,9 +7719,11 @@ async function consoleSnapshot() {
   // pending sweeps. Needs GetTransactions / PendingSweeps in the macaroon;
   // without them the pane says so instead of guessing.
   const unconfirmed = {};
+  const txTimeMs = {};   // 0.153.0: the time LND holds for each transaction of its wallet's list — a pending sweep's "since" is the time of the transaction that made the coin it sweeps
   try {
     const tx = await lndGet('/v1/transactions');
     if (tx && tx.transactions) {
+      for (const t of tx.transactions) { const ms = Number(t.time_stamp) * 1000; if (t.tx_hash && ms > 0) txTimeMs[String(t.tx_hash).toLowerCase()] = ms; }
       const zero = tx.transactions.filter((t) => Number(t.num_confirmations) === 0);
       // 0.78.1 (DP): LND's wallet keeps every transaction it PUBLISHES — a wallet's own tx
       // broadcast through this node (lij-broadcast:*), a force close whose LSP share the sweeper
@@ -7736,7 +7738,7 @@ async function consoleSnapshot() {
   } catch (e) { unconfirmed.error = 'GetTransactions: ' + e.message; }
   try {
     const sw = await lndGet('/v2/wallet/sweeps/pending');
-    if (sw && sw.pending_sweeps) unconfirmed.sweeps = sw.pending_sweeps.map((x) => ({ outpoint: ((x.outpoint || {}).txid_str || '') + ':' + ((x.outpoint || {}).output_index || 0), amount: Number(x.amount_sat), kind: x.witness_type || '', fee_rate: x.sat_per_vbyte || x.requested_sat_per_vbyte || '', tries: x.broadcast_attempts || 0 }));
+    if (sw && sw.pending_sweeps) unconfirmed.sweeps = sw.pending_sweeps.map((x) => ({ outpoint: ((x.outpoint || {}).txid_str || '') + ':' + ((x.outpoint || {}).output_index || 0), amount: Number(x.amount_sat), kind: x.witness_type || '', fee_rate: x.sat_per_vbyte || x.requested_sat_per_vbyte || '', tries: x.broadcast_attempts || 0, since_ms: txTimeMs[String((x.outpoint || {}).txid_str || '').toLowerCase()] || 0 }));   // 0.153.0: since_ms — 0 when LND's list does not hold the coin's transaction
   } catch (_) {}
   if (unconfirmed.error && !unconfirmed.sweeps) unconfirmed.error += ' — add lnrpc.Lightning/GetTransactions and walletrpc.WalletKit/PendingSweeps to the macaroon (MACAROON.md) to see this pane';
   const pend = [];
@@ -8077,6 +8079,19 @@ function leaseTtlDays(rec) {
 // without a fresh, consumed nonce — a replay months later must not close
 // channels the wallet opened since.
 const RECOVER_CLOSE_DOMAIN = 'lij-recover-close-v1:';
+// 0.153.0 (S78 Mon 2026-12-14 — the wallet repo's docs/design/balance-transfer/balance-transfer-r6.md, F2; the operator's
+// ruling of 2026-12-12 "Agreed, as the fallback for a stop between close asked and signed … Needs a one-channel
+// recover-close in the adapter", and his word of 12-14 "carry on to the end"): ONE CHANNEL. With `chan_point` in the
+// body the wallet asks for the force close of THAT channel only — a move of a channel to another provider that
+// stopped after its cooperative close was asked for: the close can no longer finish, and this box's commitment pays
+// the wallet's side to its pinned m/84 address with no delay, where the wallet's own force close would wait the
+// channel's delay. The signature is then over "lij-recover-close-one-v1:" + nonce + ":" + chan_point (the channel is
+// inside what the node key signs). Everything else is as for all channels: the limits, the nonce, the refusal while
+// a payment is in flight ON THAT CHANNEL (others are not looked at, and not touched). A channel point that is not an
+// open channel of this key: nothing is closed, and the answer says where it stands (`not_open`, with the pending
+// list). An adapter before 0.153.0 does not read `chan_point`: it checks the signature against the all-channels
+// words, finds it does not match, and closes nothing (`bad_signature`) — a wallet can never close ALL by asking for one.
+const RECOVER_CLOSE_ONE_DOMAIN = 'lij-recover-close-one-v1:';
 async function handleRecoverClose(req, res, ip) {
   // 0.96.0 (S58): the wallet checks' own address ceiling, before LND is asked to check anything (was the channel-open's 3 an hour)
   const ipLim = walletCheckIpLimit.hit(ip);
@@ -8089,11 +8104,15 @@ async function handleRecoverClose(req, res, ip) {
   if (!/^0[23][0-9a-f]{64}$/.test(pk)) return errResponse(res, 'node_pubkey must be 66 lowercase hex chars');
   if (!/^[0-9a-f]{64}$/.test(nonce)) return errResponse(res, 'nonce must be 64 hex chars');
   if (!sig) return errResponse(res, 'Missing signature');
+  // 0.153.0: one channel, when the wallet names it
+  const one = (body.chan_point === undefined || body.chan_point === null || body.chan_point === '') ? '' : String(body.chan_point).toLowerCase().trim();
+  if (one && !/^[0-9a-f]{64}:\d{1,5}$/.test(one)) return errResponse(res, 'chan_point must be <64 hex chars>:<output index>');
+  const what = one ? 'close-one' : 'close-all';
   // 1. signature → recovered pubkey must equal the claimed node key
   let recovered = '';
   try {
     const r = await lndRequest('POST', '/v1/verifymessage', {
-      msg: Buffer.from(RECOVER_CLOSE_DOMAIN + nonce, 'utf8').toString('base64'),
+      msg: Buffer.from(one ? RECOVER_CLOSE_ONE_DOMAIN + nonce + ':' + one : RECOVER_CLOSE_DOMAIN + nonce, 'utf8').toString('base64'),
       signature: sig,
     });
     const emsg = String((r && (r.message || r.error)) || '');
@@ -8144,6 +8163,14 @@ async function handleRecoverClose(req, res, ip) {
       }
     }
   } catch (e) { /* pending list is informational */ }
+  if (one) {   // 0.153.0: that channel alone — from here `open` holds it and nothing else
+    open = open.filter(c => String(c.channel_point || '').toLowerCase() === one);
+    if (!open.length) {
+      const there = pending.filter(x => String(x.chan_point || '').toLowerCase() === one);
+      console.log(`[Recover] close-one ${pk.slice(0, 16)}: ${one.slice(0, 16)}… is not an open channel of this key (${there.length ? there[0].state : 'not pending either'}) — nothing closed`);
+      return jsonResponse(res, { ok: true, one: true, reason: 'not_open', closed: [], pending: there, first_channel_height: firstChannelHeight });
+    }
+  }
   if (!open.length) {
     console.log(`[Recover] close-all ${pk.slice(0, 16)}: no open channels (${pending.length} pending)`);
     return jsonResponse(res, { ok: true, reason: 'no_channels', closed: [], pending, first_channel_height: firstChannelHeight });   // 0.77.2
@@ -8152,8 +8179,8 @@ async function handleRecoverClose(req, res, ip) {
   const inFlight = open.filter(c => Array.isArray(c.pending_htlcs) && c.pending_htlcs.length > 0)
                        .map(c => ({ chan_point: c.channel_point, htlcs: c.pending_htlcs.length }));
   if (inFlight.length) {
-    console.log(`[Recover] close-all ${pk.slice(0, 16)}: refused, ${inFlight.length} channel(s) with HTLCs in flight`);
-    return jsonResponse(res, { ok: false, reason: 'payments_in_flight', in_flight: inFlight, retry_after_s: 120 }, 409);
+    console.log(`[Recover] ${what} ${pk.slice(0, 16)}: refused, ${inFlight.length} channel(s) with HTLCs in flight`);
+    return jsonResponse(res, Object.assign({ ok: false, reason: 'payments_in_flight', in_flight: inFlight, retry_after_s: 120 }, one ? { one: true } : {}), 409);
   }
   // 5. force-close each (the same lncli call the lease loop uses)
   const closed = [], failed = [];
@@ -8167,14 +8194,14 @@ async function handleRecoverClose(req, res, ip) {
       let closingTxid = null;
       try { const m = String(out).match(/"(?:closing_)?txid"\s*:\s*"([0-9a-fA-F]{64})"/); if (m) closingTxid = m[1].toLowerCase(); } catch (_) {}
       closed.push({ chan_point: c.channel_point, capacity_sats: Number(c.capacity) || 0, wallet_side_sats: Number(c.remote_balance) || 0, closing_txid: closingTxid, result: out.slice(0, 200) });
-      console.log(`[Recover] close-all ${pk.slice(0, 16)}: force-closed ${c.channel_point} · closing txid ${closingTxid || 'NOT FOUND in lncli output: ' + String(out).replace(/\s+/g, ' ').slice(0, 120)}`);
+      console.log(`[Recover] ${what} ${pk.slice(0, 16)}: force-closed ${c.channel_point} · closing txid ${closingTxid || 'NOT FOUND in lncli output: ' + String(out).replace(/\s+/g, ' ').slice(0, 120)}`);
     } catch (e) {
       failed.push({ chan_point: c.channel_point, error: String(e.message || e).slice(0, 200) });
-      console.error(`[Recover] close-all ${pk.slice(0, 16)}: close FAILED ${c.channel_point}: ${e.message}`);
+      console.error(`[Recover] ${what} ${pk.slice(0, 16)}: close FAILED ${c.channel_point}: ${e.message}`);
     }
   }
-  if (!closed.length) return jsonResponse(res, { ok: false, reason: 'close_failed', failed, pending, first_channel_height: firstChannelHeight }, 500);
-  return jsonResponse(res, { ok: true, closed, failed, pending, first_channel_height: firstChannelHeight });   // 0.77.2
+  if (!closed.length) return jsonResponse(res, Object.assign({ ok: false, reason: 'close_failed', failed, pending, first_channel_height: firstChannelHeight }, one ? { one: true } : {}), 500);
+  return jsonResponse(res, Object.assign({ ok: true, closed, failed, pending, first_channel_height: firstChannelHeight }, one ? { one: true } : {}));   // 0.77.2 · 0.153.0: `one` when one channel was asked for
 }
 
 // ── 0.92.0 (S57, DP 2026-10-07 "Proposal 4"): MY-CHANNELS ─────────────────────────────

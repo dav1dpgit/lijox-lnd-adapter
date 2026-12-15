@@ -1498,3 +1498,25 @@ that needs a new channel on an invoice with an amount, an open wallet's too. (2)
 payment it no longer holds was not read; this file's own comments record such a write ending the interceptor's stream
 once, for 34 s.
 LIMITS KNOWN AT RELEASE: tested against stand-ins for LND and with a counted clock; at release no box had run it.
+
+**0.153.0.** Recover-close of one channel, and the Console's sweep rows. NOT A DEFECT OF THE ADAPTER: a new request, for
+the wallet's repair of a move between providers that stops (the wallet repo's
+`docs/design/balance-transfer/balance-transfer-r6.md`, F2). SEEN 2026-11-30 and 2026-12-12 on the author's nodes: a
+wallet moved a channel to another provider by closing the old channel into the new one; the move stopped after the old
+channel's close had been asked for; that close could no longer be signed, and the wallet's Lightning library closed
+the channel by force with the WALLET's transaction — the wallet's money then waits the channel's delay. The provider's
+transaction pays the wallet at once. Until 0.152.2 a wallet could ask a provider to close by force only ALL channels of
+its key (`/lsps/registry/recover-close`, for a wallet that has lost its channel data). NOW: with `chan_point` in the
+request, and the signature over "lij-recover-close-one-v1:" + nonce + ":" + chan_point, that channel alone is closed,
+when it carries no payment; other channels of the key are not looked at. A channel point that is not an open channel
+of the key closes nothing and is answered `not_open`. An adapter before 0.153.0 does not read `chan_point`; it checks
+the signature against the all-channels words, which a one-channel signature does not match, and closes nothing — a
+request for one channel can never close all (`recover-close-one.test.js`, o8, runs 0.152.2's file).
+THE CONSOLE (the operator, 2026-12-14: "for sweep rows, the 'since' column shows the try count, not a time"): the
+"Unconfirmed on-chain" card's last column showed, for a pending sweep, LND's count of broadcast tries. LND's list of
+pending sweeps holds no time. NOW the adapter hands each sweep the time LND's own transaction list holds for the
+transaction that made the coin (`since_ms`; 0 when that list has no such transaction, shown as a dash), and the count
+of tries stands with the sweep's name.
+LIMITS KNOWN AT RELEASE: tested against stand-ins for LND; at release no box had closed one channel this way. What LND
+does when asked to close by force a channel whose cooperative close is under way was not run (the wallet publishes its
+own transaction ten minutes after its request when the provider's close has not appeared).

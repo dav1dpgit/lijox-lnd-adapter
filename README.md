@@ -1,6 +1,6 @@
 # LIJOX Adapter
 
-**Status: 0.152.2 (2026-12-11). Runs live on the author's two LND nodes and, since 2026-11-19, on an independent operator's Start9 node. No third-party audit.** Every release is an annotated git tag with each file's sha256 in `RELEASES.md`; the author's two nodes deploy a tag's files and compare their hashes to that table. `KNOWN-FINDINGS.md` records defects found in the field, with dates. `MACAROON.md` is the least-privilege LND macaroon recipe the adapter needs. This repository starts from a clean first commit; the private development history is not published.
+**Status: 0.153.0 (2026-12-14). Runs live on the author's two LND nodes and, since 2026-11-19, on an independent operator's Start9 node. No third-party audit.** Every release is an annotated git tag with each file's sha256 in `RELEASES.md`; the author's two nodes deploy a tag's files and compare their hashes to that table. `KNOWN-FINDINGS.md` records defects found in the field, with dates. `MACAROON.md` is the least-privilege LND macaroon recipe the adapter needs. This repository starts from a clean first commit; the private development history is not published.
 
 The standard the adapter implements is at [dav1dpgit/LIJOX](https://github.com/dav1dpgit/LIJOX); the wallet at [dav1dpgit/lightninginajar](https://github.com/dav1dpgit/lightninginajar).
 
@@ -64,7 +64,7 @@ WHAT YOU NEED BEFORE STARTING
 1. GET THE CODE — pinned to a release, verified
        git clone https://github.com/dav1dpgit/lijox-lnd-adapter && cd lijox-lnd-adapter
        git fetch --tags
-       git checkout v0.152.2         # the newest tag — the last row of RELEASES.md
+       git checkout v0.153.0         # the newest tag — the last row of RELEASES.md
    Verify integrity against that row (since 0.57.0 every row lists
    each file's own sha256; a file the row calls unchanged keeps the
    hash of the last row that named it):
@@ -198,6 +198,22 @@ WHAT YOU NEED BEFORE STARTING
      (heard within the look at once's window) is parked for its
      opening only, 15 s, and in every other case its payment is failed
      back at once.
+   - Recover-close of ONE channel (0.153.0): a wallet whose move to
+     another provider stopped after its old channel's close was asked
+     for can ask this box to close THAT channel by force. The request
+     of /lsps/registry/recover-close then carries `chan_point`, and the
+     wallet's signature is over "lij-recover-close-one-v1:" + nonce +
+     ":" + chan_point. Only that channel is closed, and only when it
+     carries no payment; the wallet's side then arrives at its own
+     address with no waiting time. A request without `chan_point` is
+     as before: every channel of the key. An adapter before 0.153.0
+     asked for one channel closes nothing (it answers bad_signature).
+     Nothing to set.
+   - The Console's "Unconfirmed on-chain" card (0.153.0): a pending
+     sweep's last column, "since", is a time: the time LND holds for
+     the transaction that made the coin (a dash when its list has no
+     such transaction). It showed the count of tries; the count now
+     stands with the sweep's name.
    - Wallet trusts LSP (0.124.0): for a wallet that announces it
      (init feature bit 261 — LiJ engine v363+), a JIT channel's
      funding transaction is built and signed from your LND wallet but
