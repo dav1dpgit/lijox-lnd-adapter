@@ -1,6 +1,6 @@
 # LIJOX Adapter
 
-**Status: 0.154.0 (2026-12-15). Runs live on the author's two LND nodes and, since 2026-11-19, on an independent operator's Start9 node. No third-party audit.** Every release is an annotated git tag with each file's sha256 in `RELEASES.md`; the author's two nodes deploy a tag's files and compare their hashes to that table. `KNOWN-FINDINGS.md` records defects found in the field, with dates. `MACAROON.md` is the least-privilege LND macaroon recipe the adapter needs. This repository starts from a clean first commit; the private development history is not published.
+**Status: 0.155.0 (2026-12-17). Runs live on the author's two LND nodes and, since 2026-11-19, on an independent operator's Start9 node. No third-party audit.** Every release is an annotated git tag with each file's sha256 in `RELEASES.md`; the author's two nodes deploy a tag's files and compare their hashes to that table. `KNOWN-FINDINGS.md` records defects found in the field, with dates. `MACAROON.md` is the least-privilege LND macaroon recipe the adapter needs. This repository starts from a clean first commit; the private development history is not published.
 
 The standard the adapter implements is at [dav1dpgit/LIJOX](https://github.com/dav1dpgit/LIJOX); the wallet at [dav1dpgit/lightninginajar](https://github.com/dav1dpgit/lightninginajar).
 
@@ -64,7 +64,7 @@ WHAT YOU NEED BEFORE STARTING
 1. GET THE CODE — pinned to a release, verified
        git clone https://github.com/dav1dpgit/lijox-lnd-adapter && cd lijox-lnd-adapter
        git fetch --tags
-       git checkout v0.154.0         # the newest tag — the last row of RELEASES.md
+       git checkout v0.155.0         # the newest tag — the last row of RELEASES.md
    Verify integrity against that row (since 0.57.0 every row lists
    each file's own sha256; a file the row calls unchanged keeps the
    hash of the last row that named it):
@@ -237,6 +237,23 @@ WHAT YOU NEED BEFORE STARTING
      `already_seated`, which locked out a wallet that had lost its
      own record of the seat. A seat in a start or in a pool is never
      touched: that request is refused as before.
+   - NWC, zaps answered at once (0.155.0): where NWC is on, a wallet
+     user may let this box answer a Nostr app's zap request "paid" at
+     once, for the connections that wallet user chooses; LiJ pays the
+     zap itself when it is next opened. For that the wallet sends this
+     box those connections' NWC keys, and the box holds them IN MEMORY
+     ONLY — an NWC key reads and answers an app's requests; it moves
+     no money, and this box still never pays. It is on unless you set
+     `NWC_INSTANT=false`, and only on a box that passes the adapter's
+     own check at start: no crash dump of the adapter, its memory
+     never in swap (three lines in the unit — the section "NWC — the
+     provider answers a zap at once" below). The journal's line
+     `[NWC] answers at once: on` or `… off (<why>)` says which.
+   - The NWC fee cap (0.155.0): a route request that names
+     `fee_limit_sat` (a LiJ wallet names it for every payment a Nostr
+     app asked for) is refused with `fee_over_limit` when the route's
+     whole fee — LND's part and this box's own fee for the first hop —
+     is above it. A request that names no limit is served as before.
    - Wallet trusts LSP (0.124.0): for a wallet that announces it
      (init feature bit 261 — LiJ engine v363+), a JIT channel's
      funding transaction is built and signed from your LND wallet but
@@ -730,6 +747,53 @@ drops nothing. Signatures are verified by `schnorr.js`, a vendored BIP-340 imple
 the BIP's test vectors (`node schnorr.test.js`) — locked; changed only with the operator's word.
 `get_info` and `/health` advertise `nwc`; the console reports the switch, the relay, connections,
 waiting requests and wakes. `node nwc.test.js` runs the relay end to end.
+
+## NWC — the provider answers a zap at once (0.155.0)
+
+**What it is.** With the lines above, a Nostr app that asks a closed wallet to pay a zap waits until the wallet user
+opens LiJ. From 0.155.0 a wallet user may choose, connection by connection, to let this provider answer the app
+"paid" at once. LiJ then pays the zap itself, with its own keys, when it is next opened; the wallet user is notified
+("A zap is waiting") and reminded twice within five minutes. A zap LiJ could not pay, or did not pay in time, is
+shown to the wallet user in LiJ; the app is not told. **This provider never pays, never fronts and never reserves
+money.** A "paid" it sends is a statement, and it sends it only when the wallet's own limits, the wallet's balance on
+its channels here, and a route to the payee inside the NWC fee cap all allow the payment at that moment.
+
+**What this box then holds.** For each connection a wallet user switched on: that connection's NWC key, sent by the
+wallet inside the Lightning connection and encrypted once more to a key this process made at its start. With it the
+box can read that app's requests (the invoice, the amount, the payee) and sign replies in the wallet's name. It
+cannot spend. The keys, and everything read with them, are held **in this process's memory only**: never in a file,
+never in a journal line, never in an answer of any route. They are dropped when the wallet says so, when the
+connection ends, 7 days after the wallet last sent them, and when the adapter stops; after a restart nothing is held
+until the wallet connects again. `KNOWN-FINDINGS.md` (0.155.0) says what cannot be promised of a running Node.js
+program.
+
+**The switch and the box's own check.** `NWC_INSTANT` is on unless you set it to `false`, and it does nothing
+unless `NWC_ENABLED=true`. At its start the adapter checks its own box, and no setting skips the check:
+
+- no crash dump of the adapter may be written (its core limit is 0);
+- its memory may not be written to swap (the box has no swap, or the unit's `memory.swap.max` is 0);
+- where the box hands crash dumps to a program (Ubuntu's apport does), the adapter's working memory is left out of
+  them (its dump filter).
+
+On a systemd box these are three lines in the unit (`lijox-adapter.service` carries them; on a box with its own unit
+file, a drop-in):
+
+    [Service]
+    LimitCORE=0
+    MemorySwapMax=0
+    CoredumpFilter=0
+
+The journal says `[NWC] answers at once: on`, or `[NWC] answers at once: off (<which check>)`. While it is off this
+box behaves exactly as 0.154.0 did, and `/health` says `nwc.instant: false`, which greys the wallet's switch.
+
+**What the journal and the Console say.** `[NWC]` lines with the connection's key cut to 8 characters: keys held and
+dropped, a request answered at once, an answered request taken by its wallet. No amount, no payee, no reason read
+from a request. The Console's NWC card has one row, "answers at once", with counts since the start. `/health` and
+`get_info` carry the one field `nwc.instant`.
+
+**Inside the Lightning connection only.** `lijox.nwc_instant_key`, `lijox.nwc_instant_set`, `lijox.nwc_instant_list`
+and `lijox.nwc_instant_done` have no web form. `node nwc-instant.test.js` runs the whole of it against the real
+relay; `node nip44.test.js` runs NIP-44 against the official vectors; `node nwc-fee.test.js` runs the fee cap.
 
 ## Your own block-filter server (0.87+)
 

@@ -30,6 +30,14 @@
 //   LOG         [NWC] lines: events and counts only; keys cut to 8 hex; no content, no addresses.
 //
 // Signatures: schnorr.js (vendored BIP-340, DP's pick — locked). Every event's id is re-hashed here, never trusted.
+//
+// 0.155.0 (S78 Thu 2026-12-17, the operator: "Go. Build and get it done here." — the wallet repo's
+// docs/design/nwc/nwc-instant-ok-r6.md): THE SENTENCE ABOVE "NEVER HOLDS A KEY THAT READS A REQUEST, NEVER SEES THE
+// INVOICE, THE AMOUNT OR THE PAYEE" HOLDS UNLESS NWC_INSTANT is on, the box's own check passed, AND the wallet sent this
+// provider the key of that connection (nwc-instant.js — the keys in memory only; its header says the whole of it).
+// Then a request of that connection is read, checked, and — every check passed — answered "paid" at once and kept
+// with a mark until LiJ takes it. This provider still never pays. With no key held for a connection every line below
+// does what it did in 0.154.0. This file never requires nwc-instant.js: lij-adapter.js hands it in (`instant`).
 'use strict';
 
 const fs = require('fs');
@@ -85,6 +93,7 @@ function createNwc(deps) {
     verifyWalletSig = async () => '',       // (msgUtf8, sigZbase32) → the recovered node pubkey (66 hex) or '' — LND VerifyMessage
     authOk = () => false,                   // the route token
     publicHttpsUrl = '',                    // CONFIG.public.https_url (or a function of it — CONFIG is built later in lij-adapter.js) → the relay's wss URL
+    instant = null,                         // 0.155.0: nwc-instant.js, made by lij-adapter.js (null: nothing is ever read here, as before)
   } = deps;
   const ENABLED = String(env.NWC_ENABLED || 'false') === 'true';
   const TTL_CEILING_S = Math.max(60, int(env.NWC_REQUEST_TTL_CEILING_S, 3600));
@@ -119,6 +128,7 @@ function createNwc(deps) {
   function connsOf(wallet) { return Object.entries(reg.conns).filter(([, c]) => c.wallet === wallet); }
   function dropConn(servicePk, why) {
     const c = reg.conns[servicePk]; if (!c) return;
+    if (instant) { try { instant.dropConn(servicePk); } catch (_) {} }   // 0.155.0: its key is dropped; its answered zaps go with the records below
     delete reg.conns[servicePk];
     const before = ev.requests.length + ev.replies.length;
     ev.requests = ev.requests.filter((r) => r.service_pk !== servicePk);
@@ -132,9 +142,14 @@ function createNwc(deps) {
     const t = nowS(); let n = 0;
     for (const [pk, c] of Object.entries(reg.conns)) if (c.expires_at <= t) { dropConn(pk, 'expired'); n++; }
     const r0 = ev.requests.length, p0 = ev.replies.length;
-    ev.requests = ev.requests.filter((r) => r.expires_at > t);
+    // 0.155.0: a request this provider answered "paid" is not dropped at its time — it is marked expired and stays until
+    // LiJ takes it or its connection ends, so that LiJ can tell its wallet user (only while answering at once is offered)
+    const keepMarked = !!(instant && instant.offered()); let gone155 = 0;
+    if (keepMarked) for (const r of ev.requests) if (r.instant && r.instant.state !== 'expired' && r.expires_at <= t) { r.instant.state = 'expired'; gone155++; }
+    ev.requests = ev.requests.filter((r) => r.expires_at > t || (keepMarked && r.instant));
     ev.replies = ev.replies.filter((r) => r.expires_at > t);
-    if (ev.requests.length !== r0 || ev.replies.length !== p0) { persistEv(); log(`[NWC] ${r0 - ev.requests.length} request(s) and ${p0 - ev.replies.length} reply(ies) past their time — gone`); }
+    if (ev.requests.length !== r0 || ev.replies.length !== p0 || gone155) { persistEv(); log(`[NWC] ${r0 - ev.requests.length} request(s) and ${p0 - ev.replies.length} reply(ies) past their time — gone${gone155 ? `; ${gone155} answered request(s) past their time, kept for their wallet` : ''}`); }
+    if (instant) { try { instant.sweepTick(); } catch (_) {} }
     wakesToday = wakesToday.filter((ms) => now() - ms < 86_400_000);
     wakesNotSentToday = wakesNotSentToday.filter((ms) => now() - ms < 86_400_000);
     return n;
@@ -253,13 +268,15 @@ function createNwc(deps) {
       if (!c) { send(s, ['OK', e.id, false, 'blocked: not a registered service key']); return; }
       if (e.pubkey !== c.client_pk) { send(s, ['OK', e.id, false, 'blocked: not this connection\'s app']); log(`[NWC] request for ${short(p)} from a foreign key refused`); return; }
       if (Math.abs(e.created_at - t) > SKEW_S) { send(s, ['OK', e.id, false, 'invalid: created_at is more than 10 minutes off']); return; }
-      const waiting = ev.requests.filter((r) => r.service_pk === p).length;
+      const waiting = ev.requests.filter((r) => r.service_pk === p && !r.instant).length;   // 0.155.0: answered requests have their own cap (nwc-instant.js)
       if (waiting >= MAX_WAITING_PER_CONN) { send(s, ['OK', e.id, false, `rate-limited: ${MAX_WAITING_PER_CONN} requests already waiting`]); log(`[NWC] request for ${short(p)} refused — ${waiting} waiting`); return; }
       if (ev.requests.some((r) => r.event.id === e.id)) { send(s, ['OK', e.id, true, 'duplicate: already have this event']); return; }
       let expires = Math.min(e.created_at + c.ttl_s, e.created_at + TTL_CEILING_S);
       const expTag = Number(tagValue(e, 'expiration'));
       if (Number.isInteger(expTag) && expTag > 0) expires = Math.min(expires, expTag);
       if (expires <= t) { send(s, ['OK', e.id, false, 'invalid: already expired']); return; }
+      if (inFlight155.has(e.id)) { send(s, ['OK', e.id, true, 'duplicate: already have this event']); return; }
+      if (instant && instant.holds(p)) { instantPath(s, e, c, p, expires, waiting); return; }   // 0.155.0: the wallet sent this connection's key
       ev.requests.push({ service_pk: p, client_pk: e.pubkey, wallet: c.wallet, expires_at: expires, stored_at: t, event: e });
       persistEv();
       send(s, ['OK', e.id, true, '']);
@@ -279,6 +296,7 @@ function createNwc(deps) {
         // the request it answers is done
         const eid = tagValue(e, 'e');
         if (eid) { const n0 = ev.requests.length; ev.requests = ev.requests.filter((r) => r.event.id !== eid); if (ev.requests.length !== n0) log(`[NWC] request ${short(eid)} answered`); }
+        if (eid && instant) { try { instant.onWalletReply(eid); } catch (_) {} }   // 0.155.0
         persistEv();
       }
       send(s, ['OK', e.id, true, '']);
@@ -287,6 +305,52 @@ function createNwc(deps) {
       return;
     }
     send(s, ['OK', e.id, false, 'blocked: not an NWC event kind']);
+  }
+
+  // 0.155.0: A REQUEST OF A CONNECTION WHOSE KEY THE WALLET SENT. nwc-instant.js reads and checks it (it asks LND, so
+  // this waits), then ONE of four things happens, each in one go with nothing in between:
+  //   answer   the request is kept WITH ITS MARK and the "paid" reply beside it, written once; then the app is told
+  //            OK, the reply goes out, the request goes to the wallet's open subscription (it always finds the reply
+  //            already there), and the wallet user is notified
+  //   error    an honest NIP-47 error goes out at once (the wallet's own limit, its balance); nothing is kept but it
+  //   again    the same invoice in a new request: a new "paid" for it, nothing more kept
+  //   pass     TODAY'S PATH — the five lines of the branch above, as they stand there
+  const inFlight155 = new Set();
+  function instantPath(s, e, c, p, expires, waiting) {
+    inFlight155.add(e.id);
+    Promise.resolve().then(() => instant.decide(e, c)).catch(() => ({ kind: 'pass' })).then((d) => {
+      inFlight155.delete(e.id);
+      if (!reg.conns[p]) { send(s, ['OK', e.id, false, 'blocked: not a registered service key']); return; }   // the connection ended meanwhile
+      if (ev.requests.some((r) => r.event.id === e.id)) { send(s, ['OK', e.id, true, 'duplicate: already have this event']); return; }
+      const t2 = nowS();
+      if (d && d.kind === 'answer') {
+        const rec = { service_pk: p, client_pk: e.pubkey, wallet: c.wallet, expires_at: d.mark.until, stored_at: t2, event: e, instant: { reply_id: d.reply.id, at: d.mark.at, until: d.mark.until, state: 'waiting' } };
+        ev.requests.push(rec);
+        ev.replies.push({ service_pk: p, client_pk: e.pubkey, wallet: c.wallet, expires_at: d.mark.until, stored_at: t2, event: d.reply });
+        persistEv();
+        send(s, ['OK', e.id, true, '']);
+        deliver(ev.replies[ev.replies.length - 1]);
+        deliver(rec);
+        log(`[NWC] request for ${short(p)} answered at once (kept for its wallet until ${new Date(d.mark.until * 1000).toISOString()})`);
+        try { instant.answered(e.id, d.meta); } catch (_) {}
+        return;
+      }
+      if (d && (d.kind === 'error' || d.kind === 'again')) {
+        ev.replies.push({ service_pk: p, client_pk: e.pubkey, wallet: c.wallet, expires_at: t2 + 60, stored_at: t2, event: d.reply });
+        persistEv();
+        send(s, ['OK', e.id, true, '']);
+        deliver(ev.replies[ev.replies.length - 1]);
+        log(`[NWC] request for ${short(p)} ${d.kind === 'error' ? 'answered at once with an error' : 'answered at once (asked again)'}`);
+        return;
+      }
+      if (expires <= t2) { send(s, ['OK', e.id, false, 'invalid: already expired']); return; }
+      ev.requests.push({ service_pk: p, client_pk: e.pubkey, wallet: c.wallet, expires_at: expires, stored_at: t2, event: e });
+      persistEv();
+      send(s, ['OK', e.id, true, '']);
+      log(`[NWC] request stored for ${short(p)} (${waiting + 1} waiting; until ${new Date(expires * 1000).toISOString()})`);
+      deliver(ev.requests[ev.requests.length - 1]);
+      wake(c.wallet);
+    });
   }
 
   function onAuth(s, e) {
@@ -359,12 +423,30 @@ function createNwc(deps) {
       });
     });
     log(`[NWC] relay on ${RELAY_PATH} (${ENABLED ? 'ON' : 'off'}; ${Object.keys(reg.conns).length} connection(s), ${ev.requests.length} request(s) waiting)`);
+    if (instant) log(`[NWC] ${instant.startLine()}`);   // 0.155.0
   }
 
   const summary = () => ({ connections: Object.keys(reg.conns).length, wallets: new Set(Object.values(reg.conns).map((c) => c.wallet)).size, waiting: ev.requests.length, replies_kept: ev.replies.length, wakes_today: wakesToday.filter((ms) => now() - ms < 86_400_000).length, wakes_not_sent_today: wakesNotSentToday.filter((ms) => now() - ms < 86_400_000).length, sockets: sockets.size });
   const settings = () => ({ enabled: ENABLED, request_ttl_ceiling_s: TTL_CEILING_S, max_connections: MAX_CONNS_PER_WALLET, max_waiting: MAX_WAITING_PER_CONN, wake_min_interval_s: WAKE_MIN_INTERVAL_MS / 1000, relay: relayUrlOf() });
   const capability = { enabled: ENABLED, get relay() { return ENABLED ? relayUrlOf() : null; }, request_ttl_ceiling_s: TTL_CEILING_S, max_connections: MAX_CONNS_PER_WALLET, max_waiting: MAX_WAITING_PER_CONN, encryption: ['nip44_v2'] };
 
+  // 0.155.0: `instant` on /health and get_info — true only with the switch on and the box's check passed; nothing else
+  // of it is said there. And nwc-instant.js is handed what it needs of this file's store.
+  Object.defineProperty(capability, 'instant', { enumerable: true, get() { return !!(instant && instant.offered()); } });
+  if (instant) {
+    instant.bind({
+      marked: () => ev.requests.filter((r) => r.instant),
+      take: (id) => {
+        const r = ev.requests.find((x) => x.instant && x.event.id === id); if (!r) return null;
+        ev.requests = ev.requests.filter((x) => x !== r);
+        ev.replies = ev.replies.filter((x) => x.event.id !== r.instant.reply_id);
+        persistEv();
+        log(`[NWC] answered request ${short(id)} taken by its wallet`);
+        return r;
+      },
+      connOf: (pk) => reg.conns[pk] || null,
+    });
+  }
   return { handle, attach, sweep, summary, settings, capability, _reg: () => reg, _ev: () => ev, _sockets: () => sockets };
 }
 

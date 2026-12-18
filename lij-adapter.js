@@ -431,6 +431,7 @@ const { createJitGuard } = require('./jit-guard');
 const { createJitFunding } = require('./jit-funding');   // 0.124.0 (S67): WALLET TRUSTS LSP — the held open (the funding published only once the wallet has claimed)   // 0.104.0 (S59): the JIT guard — funded-but-failed opens counted, JIT halted at three   // 0.97.0 (S58): LIJOX's Tatara — the provider's part of the Mix; see tatara.js
 const { createKitHolder } = require('./kits.js');
 const { createNwc } = require('./nwc.js');   // 0.86.0 (S50, DP GO — NWC): the provider's half — registration, the relay at /nwc, the wake; see nwc.js
+const { createNwcInstant } = require('./nwc-instant.js');   // 0.155.0: NWC — the provider answers a zap at once (the keys in memory only); see nwc-instant.js. Required AFTER nwc.js, never by it.
 const { incomingBroadcastDelta } = require('./lnd-margins');   // 0.133.4: how many blocks below an incoming HTLC's expiry the running LND goes on-chain (16 from LND 0.21; 10 before)
 const { createSentWatch } = require('./sent-watch');   // 0.133.0 (S70): a wallet's sent payment settled or failed here while that wallet is offline — the wake and the Console's line; see sent-watch.js
 const { createPushRail } = require('./push.js');   // 0.82.0 (S49, DP GO — PUSH KEY step B): lock / claim / deliver / void / status; see push.js // 0.79.0 (S48, DP GO — LIJOX BLACK START BS1): the kit holder — sealed escape kits, one per identity, newest-wins; see kits.js
@@ -1495,7 +1496,38 @@ const copyWatch = new CopyWatch();
 // further down the file, and the function declarations are hoisted anyway.
 // 0.86.0 (S50, DP GO — NWC): the wallet registers each connection's (service key, client key) pair, signed with its
 // node key; the relay keeps the encrypted requests for a sleeping phone and wakes it; nothing here reads a request.
+// 0.155.0 (S78 Thu 2026-12-17, the operator: "Go. Build and get it done here." — the wallet repo's
+// docs/design/nwc/nwc-instant-ok-r6.md): NWC — THE PROVIDER ANSWERS A ZAP AT ONCE. nwc-instant.js holds, in this
+// process's memory only, the NWC keys a wallet sent for the connections its user chose, and with them reads and
+// answers those apps' zap requests. What it is handed here are READS (LND's invoice decode, the channel list, a route
+// query) and the wake. IT IS HANDED NOTHING THAT PAYS, OPENS, CLOSES OR SIGNS A TRANSACTION.
+const nwcInstant = createNwcInstant({
+  log: (m) => console.log(m),
+  decode: (bolt11) => lndGet('/v1/payreq/' + encodeURIComponent(bolt11)),
+  walletRoomMsat: async (wallet) => {
+    const data = await lndGet('/v1/channels');   // every open channel, active or not: a closed wallet's channels are not active
+    if (!data || !Array.isArray(data.channels)) throw new Error('the channel list could not be read');
+    let room = 0n;
+    for (const c of data.channels) {
+      if (String(c.remote_pubkey || '').toLowerCase() !== wallet) continue;
+      if (jitFunding.isBlocked(String(c.channel_point || ''))) continue;
+      room += walletSideRoomMsat(c);
+    }
+    return Number(room);
+  },
+  routeFeeMsat: async ({ payee, amount_sat, route_hints, fee_limit_sat }) => {
+    // the route build's own question to LND (the handler of POST /v1/route/build), asked for the zap's payee
+    const lndBody = { pub_key: payee, amt: String(amount_sat), fee_limit: { fixed: String(fee_limit_sat) }, use_mission_control: (process.env.ROUTE_BUILD_USE_MC || 'on') !== 'off' };
+    if (Array.isArray(route_hints) && route_hints.length > 0) lndBody.route_hints = route_hints;
+    return routeFeeSumMsat(await routeBuildWithSynthesis(payee, amount_sat, lndBody, route_hints));
+  },
+  localPubkey: () => String(LOCAL_PUBKEY || '').toLowerCase(),
+  push: (wallet, extra, ttlS) => wakePush(wallet, undefined, 'nwc_zap', extra, ttlS),   // content-free: { t: 'nwc_zap', r: 0|1|2 }
+  hasPush: (wallet) => !!(PUSH_ENABLED && pushSubs[String(wallet || '').toLowerCase()]),
+  ttlCeilingS: Math.max(60, parseInt(process.env.NWC_REQUEST_TTL_CEILING_S, 10) || 3600),
+});
 const nwc = createNwc({
+  instant: nwcInstant,   // 0.155.0
   dataDir: DATA_DIR, log: (m) => console.log(m),
   sendWakePush: (pk, kind) => wakePush(pk, undefined, kind),   // 0.143.0: the answer with its reason — the [NWC] line says what happened
   authOk: (req) => authOk(req),
@@ -1507,6 +1539,13 @@ const nwc = createNwc({
     return String((r && r.pubkey) || '').toLowerCase();
   },
 });
+// 0.155.0: the wallet's four requests for "answer at once" — INSIDE THE LIGHTNING CONNECTION ONLY: registered here
+// and nowhere else (no row in REST142, no web route, no entry in the moved-forms lists), and without `money`, so
+// nothing of them is kept by once(). The caller is the connection's key.
+lijoxRpc.register('lijox.nwc_instant_key', () => nwcInstant.rpc.key());
+lijoxRpc.register('lijox.nwc_instant_set', (caller, params) => nwcInstant.rpc.set(caller.pubkey, params));
+lijoxRpc.register('lijox.nwc_instant_list', (caller) => nwcInstant.rpc.list(caller.pubkey));
+lijoxRpc.register('lijox.nwc_instant_done', (caller, params) => nwcInstant.rpc.done(caller.pubkey, params));
 // 0.113.0 (S63, DP 2026-10-26 — Push item 5, and the sender's wake of item 1): the sender's lock, found as an INCOMING
 // HTLC on the sender's OPEN channel (listchannels' pending_htlcs, hash_lock = the push's hash). Answers {ok, chan_point,
 // active, expiration_height, height} when it sits there, {ok:false, reason} when no open channel of the sender's carries
@@ -3068,6 +3107,36 @@ function channelOpenFeeMsat(amountMsat, clientPubkey, scarcityPct) {
   return (base * sc) / 100n;
 }
 function lnurlpFeeMsat(amountMsat, clientPubkey) { return channelOpenFeeMsat(amountMsat, clientPubkey); }
+
+// 0.155.0: what the WALLET can send over this channel, as this node's LND lists it — the wallet's side, less the
+// reserve the wallet must keep, less the same 1,000 sats (and the commitment's fee twice with one more HTLC where the
+// wallet opened the channel). A READ for nwc-instant.js's balance check; the wallet's own engine decides when it pays.
+function walletSideRoomMsat(c) {
+  const remote = BigInt(c.remote_balance || '0');
+  const reserve = BigInt((c.remote_constraints && c.remote_constraints.chan_reserve_sat) || c.remote_chan_reserve_sat || '0');
+  let fees = 0n;
+  if (c.initiator === false) {
+    const commitFee = BigInt(c.commit_fee || '0');
+    const feePerKw = BigInt(c.fee_per_kw || '0');
+    fees = 2n * (commitFee + (172n * feePerKw + 999n) / 1000n);
+  }
+  const room = remote - reserve - fees - 1000n;
+  return room > 0n ? room * 1000n : 0n;
+}
+// 0.155.0: THE WHOLE FEE of the first route of a route answer, as the paying wallet meets it. LND is asked from THIS
+// node, so its total_fees_msat is the fee from this node onward; this node's own fee for forwarding the wallet's
+// payment into the route's first channel is not in it (the wallet adds that hop from lsp_first_hop_policy). The sum
+// of the two is what a fee limit is held against. → millisats, or null when the answer holds no route.
+async function routeFeeSumMsat(lndResp) {
+  const rt = lndResp && Array.isArray(lndResp.routes) && lndResp.routes[0];
+  if (!rt || !Array.isArray(rt.hops) || rt.hops.length === 0) return null;
+  const lndFee = Number(rt.total_fees_msat || 0) || Number(rt.total_fees || 0) * 1000;
+  const forwarded = Number(rt.total_amt_msat || 0) || Number(rt.total_amt || 0) * 1000;
+  let pol = lndResp.lsp_first_hop_policy || null;
+  if (!pol) { try { pol = await lookupChannelPolicy(rt.hops[0].chan_id); } catch (_) { pol = null; } }
+  const own = pol ? (Number(pol.fee_base_msat || 0) + Math.floor(forwarded * Number(pol.fee_proportional_millionths || 0) / 1000000)) : 0;
+  return lndFee + own;
+}
 
 // 0.84.0 (S49, DP's journals — the third Push Key field finding): THE ROOM. What LND will actually send on our
 // side of a channel is not local_balance: the channel reserve stays put, and the initiator (this LSP, on every
@@ -7523,6 +7592,7 @@ function settingsReport() {
     row('NWC', 'switch', 'NWC_ENABLED', nwc.settings().enabled ? 'on' : 'off', '', 'off by default; on = this provider keeps and relays NWC requests for its wallets (never pays, never reads one) — 0.86.0'),
     row('NWC', 'request ttl ceiling', 'NWC_REQUEST_TTL_CEILING_S', nwc.settings().request_ttl_ceiling_s, 's', 'the longest a waiting request is kept; the wallet\'s own dial governs within it'),
     row('NWC', 'relay', '', nwc.settings().relay || 'n/a', '', 'derived from PUBLIC_HTTPS_URL — the same tunnel, path /nwc'),
+    row('NWC', 'answers at once', 'NWC_INSTANT', nwcInstant.offered() ? 'on' : 'off', '', 'on unless set to false, where NWC is on and this box passes its own check; this provider then holds, in memory only, the NWC keys a wallet sends it, and answers that wallet\'s zap requests "paid" for LiJ to pay when it is opened (never pays) — 0.155.0'),
     row('Zaps', 'offered', 'ZAPS_ENABLED', zaps.summary().enabled ? 'on' : 'off', '', zaps.summary().enabled ? 'this provider OFFERS zaps (NIP-57); an address takes them only while its wallet has turned them on (Privacy → LSP → Nostr zaps in the wallet) — 0.132.0' : 'off by default — ' + zaps.summary().why_off),
     row('Zaps', 'wallets with zaps on', '', zaps.summary().wallets_on === null ? 'n/a' : String(zaps.summary().wallets_on), '', 'each wallet\'s own signed choice (client-prefs.json); a wallet that never chose has them off'),
     row('Zaps', 'receipt keys', '', zaps.summary().key_file ? 'one per address' : 'n/a', '', 'each address\'s nostrPubkey is made from DATA_DIR/zap-receipt.key and the address name — no one key signs for two addresses (0.132.0)'),
@@ -7810,6 +7880,7 @@ async function consoleSnapshot() {
     channels, wallets, wallet_count: walletCount, pending: pend, unconfirmed, summary_note: consoleNotes.summary.text || '',
     delegate: (() => { try { return lijDelegate.report(); } catch (_) { return null; } })(),   // 0.77.0: the delegate rail's guardrails
     nwc: Object.assign({}, nwc.settings(), nwc.summary()),   // 0.86.0: connections, waiting requests, wakes today
+    nwc_instant: nwcInstant.summary(),   // 0.155.0: answering at once — numbers and the reason when it is off; for the Console alone, never on /health
     not_inside: (() => { try { return formCounts.today(); } catch (_) { return null; } })(),   // 0.146.0: today's moved requests that came as web requests
     onchain_pay: (() => { try { return onchainPay.summary(); } catch (_) { return null; } })(),   // 0.120.0: the Float pane — the float, the open payments, the take-backs due, fees and chain costs
     tower: (() => { try { return towerReport(); } catch (_) { return null; } })(),   // 0.128.0
@@ -10405,6 +10476,17 @@ const handleHttp = async (req, res) => {   // 0.113.1 (F18): the handler is a na
       } catch (e) {
         console.warn(`[Phase10b] lsp_first_hop_policy enrichment skipped: ${e.message}`);
       }
+      // 0.155.0 (the NWC fee cap, the operator 2026-12-17): A NAMED LIMIT IS HELD AGAINST THE WHOLE FEE. LND applied
+      // fee_limit to its own part (from this node onward); with this node's own first-hop fee the sum can still be
+      // above what the wallet named. Then no route is handed out — said with status 200 in the form of no_route (the
+      // engine counts any other status as a lost try and asks again). A request that names no limit never comes here.
+      if (Number.isInteger(feeLimitSat) && feeLimitSat > 0 && lndResp && Array.isArray(lndResp.routes) && lndResp.routes.length > 0) {
+        const _sum155 = await routeFeeSumMsat(lndResp);
+        if (_sum155 !== null && _sum155 > feeLimitSat * 1000) {
+          console.log(`[Phase10b] route answer: none inside the named fee limit (the whole fee ${_sum155} msat, the limit ${feeLimitSat * 1000} msat)`);
+          return jsonResponse(res, { ok: false, error: 'fee_over_limit', routes: [], fee_msat: _sum155, limit_msat: feeLimitSat * 1000 }, 200);
+        }
+      }
       // B-2: dialect-correct the answer -- any hop over one of OUR alias-
       // negotiated channels must carry the ALIAS (what the switch indexes),
       // not the real scid (which it refuses by design). Runs AFTER the
@@ -10867,6 +10949,7 @@ function shutdown(signal) {
     try { htlcInterceptor.stop(); } catch (e) { console.error('[Shutdown] interceptor stop error:', e.message); }
   }
   try { formCounts.flush(); } catch (_) {}   // 0.137.0: the last minute's counts
+  try { nwcInstant.stop(); } catch (_) {}   // 0.155.0: the NWC keys held in memory are set to zero before the exit
   try { sentWatch.flush(); } catch (_) {}   // 0.133.0: the answers given to LND and the wakes sent, written before the exit
   if (chainBridge) {
     try { chainBridge.stop(); } catch (e) { console.error('[Shutdown] bridge stop error:', e.message); }

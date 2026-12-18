@@ -212,6 +212,14 @@ sudo sed -i 's|ghcr.io/dav1dpgit/lnd-terminus:v0.21.8-beta[-0-9]*@sha256:[0-9a-f
   been through an umbrelOS update with the adapter installed.
 - Back up `~/lij-adapter` (`.env` and the data files beside the code) off the box.
 
+## NWC, zaps answered at once (0.155.0)
+
+Only if you turned NWC on (`NWC_ENABLED=true`). The adapter then offers to answer a wallet's zap requests "paid" at
+once for the wallet users who choose it, and for that holds their NWC keys in its memory only — it never pays. It
+offers this only when its unit carries three lines that keep its memory off the disk (`LimitCORE=0`,
+`MemorySwapMax=0`, `CoredumpFilter=0`); the release's ride gives them as a drop-in file. After a restart the journal
+says `[NWC] answers at once: on`, or `off (<which check>)`. `NWC_INSTANT=false` in the adapter's `.env` turns it off.
+
 ## Stay online
 
 While this box is off, its wallets cannot pay or be paid, and after 24 hours the LIJOX registry marks it stale.

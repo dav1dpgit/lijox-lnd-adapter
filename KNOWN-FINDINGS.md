@@ -1544,3 +1544,26 @@ neither check in nor leave, and `seat()` refused it until the list dropped the s
 waits is given up for the new one, which goes to the end of the line; a seat in a start or in a pool is refused as
 before (`tatara-list.test.js` L1, `tatara-doors.test.js` D2).
 LIMITS KNOWN AT RELEASE: tested against stand-ins; at release no box had run a new start.
+
+**0.155.0.** NWC — the provider answers a zap at once; the NWC fee cap. (The operator, 2026-12-17: his rulings of that
+day on rounds 2 to 5 of the wallet repo's docs/design/nwc/nwc-instant-ok-*.md, and "Go. Build and get it done here.")
+WHAT CHANGED IN WHAT THIS PROVIDER KNOWS: until 0.154.0 it never held a key that reads an NWC request. From 0.155.0,
+for the connections a wallet user switches on, it holds that connection's NWC key and reads that app's requests — the
+invoice, the amount, the payee. It holds them in memory only (nwc-instant.js) and still never pays.
+A SECRET HELD IN A RUNNING NODE.JS PROGRAM CANNOT BE WIPED WITH CERTAINTY — a standing finding. The key's bytes are a
+Buffer that is set to zero when dropped; but the signing arithmetic (schnorr.js) works on numbers the language copies
+and frees by itself, the wallet's message is a string while it is read, and the garbage collector may have moved any
+of them. What is promised and tested (nwc-instant.test.js K1): never in a file, never in a log line, never in an
+answer; the Buffers zero when dropped; nothing held after a restart. What is NOT promised: that no copy remains in
+the running process's memory until that memory is used again. This is why the adapter refuses to offer it on a box
+where its memory could reach the disk (a crash dump, swap).
+AFTER A RESTART the amounts of zaps answered before it are not known to the adapter any more (they were in memory):
+until LiJ takes those zaps, the day's limit and the balance check for NEW zaps of that wallet do not count them. The
+wallet's own engine holds its limits when it pays; a zap answered in that gap can end "not paid" in LiJ.
+THE 30 SECONDS ARE BY PAYEE NODE (as in the wallet): everyone who receives zaps through one service shares that
+service's node, so a second zap inside 30 s to anyone on the same service is not answered at once.
+LND SEES AN INVOICE this provider decodes and the route it asks for, as it sees any invoice it decodes; it never sees
+an NWC key (the wallet's message is encrypted to the adapter's memory key before it enters the Lightning connection).
+NOT TESTED AT RELEASE: on a box (the tests run the real relay against stand-ins for LND); under Docker; what apport
+does with a dump of the adapter when `CoredumpFilter=0` is set (the ride's own test); Nostr apps other than Nostur
+on an empty preimage.

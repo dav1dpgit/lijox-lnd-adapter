@@ -30,6 +30,14 @@ RestartSec=5
 LogRateLimitIntervalSec=30
 LogRateLimitBurst=1000
 
+# 0.155.0 (NWC, zaps answered at once): the adapter may hold wallets' NWC keys in its memory. These three lines keep
+# that memory off the disk: no crash dump of the adapter, none of its memory in swap, and its working memory left out
+# of a dump where the box hands dumps to a program. The adapter checks them itself at start and does not offer
+# "answers at once" without them. Nothing else on the box changes.
+LimitCORE=0
+MemorySwapMax=0
+CoredumpFilter=0
+
 # Hardening — least privilege by default.
 NoNewPrivileges=true
 ProtectSystem=strict
