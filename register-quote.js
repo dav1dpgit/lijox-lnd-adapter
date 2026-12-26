@@ -92,6 +92,21 @@ function parseAmount(s) {
   return null;
 }
 
+/// 0.156.0 — THE PAYOR'S OWN FIGURE. A payor's wallet may say, with its invoice request on a Register callback, the
+/// amount its own screen shows the payor in the shop's currency: `payer_code=<CODE>&payer_units=<whole smallest units>`.
+/// It is a note beside the agreed rate's record and nothing more: it never changes the invoice, the msats or the
+/// provider's own `units`. The shop's Register decides whether to show it (only when it is within the Register's own
+/// tolerance of the provider's figure). Returns the units as a decimal string without leading zeros, or null: no
+/// figure, a code that is not the stamp's currency, or a figure that is not 1–15 digits or is zero. NEVER A REFUSAL
+/// over it — a figure that cannot be read is left out and the request goes on as it would have.
+function payerUnits(codeRaw, unitsRaw, quoteCode) {
+  const c = String(codeRaw == null ? '' : codeRaw);
+  const u = String(unitsRaw == null ? '' : unitsRaw);
+  if (!/^[A-Za-z]{3}$/.test(c) || !/^[A-Za-z]{3}$/.test(String(quoteCode || '')) || c.toUpperCase() !== String(quoteCode).toUpperCase()) return null;
+  if (!/^[0-9]{1,15}$/.test(u) || /^0+$/.test(u)) return null;
+  return u.replace(/^0+/, '');
+}
+
 function createRegisterQuote(deps) {
   const { dataDir = null, now = () => Date.now(), log = () => {}, lifeS = STAMP_LIFE_S } = deps || {};
   let secret = null;
@@ -137,7 +152,8 @@ function createRegisterQuote(deps) {
   /// had no rate), the name, the raw `amount`, the name's entries (each may carry `register.stamp_id` from an earlier
   /// use — the use is on the entry, so it survives a restart), the time, and a way to get the rate held now for a code.
   /// Out: { amt (BigInt msats; 0n = no usable amount), quote (the agreed rate, or null = a plain request), why (for
-  /// the journal when a Register callback ended plain), same (the entry whose unpaid invoice is to be returned again) }.
+  /// the journal when a Register callback ended plain), same (the entry whose unpaid invoice is to be returned again),
+  /// replace (0.158.0: the entry whose unpaid invoice the new one takes the place of, or null) }.
   function decide({ stampText, name, amountRaw, entries, nowS, liveMilli }) {
     const isRegisterCb = stampText !== null && stampText !== undefined;
     let quote = null, why = '';
@@ -161,19 +177,31 @@ function createRegisterQuote(deps) {
         amt = live ? msatsFor(a.units, live) : 0n;
       }
     }
-    // ONE USE. The same stamp with the same msats while its invoice is still unpaid and alive = the payor's wallet
-    // asking again after a lost answer: the same invoice goes back. Used any other way — another amount, or an invoice
-    // already paid or ended — the stamp is spent and this is a plain request (v2.1 §2).
+    // ONE SALE. The same stamp with the same msats while its invoice is still unpaid and alive = the payor's wallet
+    // asking again after a lost answer: the same invoice goes back.
+    // 0.158.0 (the operator, 2026-12-24, on "the provider cancels the first unpaid invoice, makes the new one at the same
+    // rate, and tells the Register the new amount": "agreed. Go ahead."): THE SAME STAMP WITH ANOTHER AMOUNT, WHILE ITS
+    // INVOICE IS STILL UNPAID AND ALIVE, IS THE PAYOR CHANGING THE AMOUNT — the rate stands, a new invoice is made, and
+    // the caller takes the first one back (`replace`). Until then this was a plain request with no word to the
+    // Register, which went on showing the first amount. The stamp is spent, as before, once a payment has ARRIVED on
+    // its invoice (held, being delivered, or paid) or its invoice has ended: then it is a plain request (v2.1 §2).
+    // Which invoice is "its invoice": the newest made under the stamp — an earlier one was taken back for it.
     if (quote) {
-      const used = (entries || []).find((e) => e && e.register && e.register.stamp_id === quote.id) || null;
+      let used = null;
+      for (const e of (entries || [])) {
+        if (!e || !e.register || e.register.stamp_id !== quote.id) continue;
+        if (!used || Number(e.register.at || 0) >= Number(used.register.at || 0)) used = e;
+      }
       if (used) {
-        if (used.status === 'reserved' && used.pr && String(used.register.invoice_msat) === amt.toString() && Number(used.register.exp_s || 0) > Number(nowS)) return { amt, quote: null, why: '', same: used };
+        const live = used.status === 'reserved' && !!used.pr && Number(used.register.exp_s || 0) > Number(nowS);
+        if (live && String(used.register.invoice_msat) === amt.toString()) return { amt, quote: null, why: '', same: used, replace: null };
+        if (live && amt > 0n) return { amt, quote, why: '', same: null, replace: used };
         quote = null; why = 'already used';
       }
     }
-    return { amt, quote, why, same: null };
+    return { amt, quote, why, same: null, replace: null };
   }
   return { make, read, decide, lifeS };
 }
 
-module.exports = { createRegisterQuote, currencyEntry, currencyDecimals, multiplierMilli, multiplierString, milliFromString, msatsFor, unitsFor, parseAmount, STAMP_LIFE_S, STAMPED_INVOICE_LIFE_S, KEY_FILE };
+module.exports = { createRegisterQuote, currencyEntry, currencyDecimals, multiplierMilli, multiplierString, milliFromString, msatsFor, unitsFor, parseAmount, payerUnits, STAMP_LIFE_S, STAMPED_INVOICE_LIFE_S, KEY_FILE };

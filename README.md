@@ -1,6 +1,6 @@
 # LIJOX Adapter
 
-**Status: 0.155.0 (2026-12-17). Runs live on the author's two LND nodes and, since 2026-11-19, on an independent operator's Start9 node. No third-party audit.** Every release is an annotated git tag with each file's sha256 in `RELEASES.md`; the author's two nodes deploy a tag's files and compare their hashes to that table. `KNOWN-FINDINGS.md` records defects found in the field, with dates. `MACAROON.md` is the least-privilege LND macaroon recipe the adapter needs. This repository starts from a clean first commit; the private development history is not published.
+**Status: 0.160.0 (2026-12-26). Runs live on the author's two LND nodes and, since 2026-11-19, on an independent operator's Start9 node. No third-party audit.** Every release is an annotated git tag with each file's sha256 in `RELEASES.md`; the author's two nodes deploy a tag's files and compare their hashes to that table. `KNOWN-FINDINGS.md` records defects found in the field, with dates. `MACAROON.md` is the least-privilege LND macaroon recipe the adapter needs. This repository starts from a clean first commit; the private development history is not published.
 
 The standard the adapter implements is at [dav1dpgit/LIJOX](https://github.com/dav1dpgit/LIJOX); the wallet at [dav1dpgit/lightninginajar](https://github.com/dav1dpgit/lightninginajar).
 
@@ -64,7 +64,7 @@ WHAT YOU NEED BEFORE STARTING
 1. GET THE CODE — pinned to a release, verified
        git clone https://github.com/dav1dpgit/lijox-lnd-adapter && cd lijox-lnd-adapter
        git fetch --tags
-       git checkout v0.155.0         # the newest tag — the last row of RELEASES.md
+       git checkout v0.160.0         # the newest tag — the last row of RELEASES.md
    Verify integrity against that row (since 0.57.0 every row lists
    each file's own sha256; a file the row calls unchanged keeps the
    hash of the last row that named it):
@@ -254,6 +254,95 @@ WHAT YOU NEED BEFORE STARTING
      app asked for) is refused with `fee_over_limit` when the route's
      whole fee — LND's part and this box's own fee for the first hop —
      is above it. A request that names no limit is served as before.
+   - Register, the payor's own figure (0.156.0): a payor's wallet may
+     send, with its invoice request on a Register callback, the
+     amount its own screen shows the payor in the shop's currency
+     (`payer_code` and `payer_units`, whole smallest units). This box
+     keeps it beside the agreed rate's record and hands it to the
+     shop's Register, which shows it only when it is close to this
+     box's own figure and shows this box's figure otherwise. It
+     changes nothing of the invoice, the msats or this box's own
+     figure. The Register answer carries `payerUnitsAllowed: true`
+     where the callback reads it. A figure in another currency than
+     the shop's, or one that is not whole units, is left out; nothing
+     is refused over it.
+   - Several channels made into one (0.159.0, `merge.js`; on unless
+     `MERGE_ENABLED=false`): a wallet with two or more channels here
+     asks for the plan (`POST /v1/merge/quote`, signed by its node
+     key, or `lijox.merge_quote` inside the Lightning connection),
+     giving what it can send out of each channel. This box answers
+     with every way it sees: each channel that could stay, and a new
+     channel, with what would move, each part of the fee, and
+     whether it fits. A channel that stays must have room, on this
+     box's side, for everything that comes out of the others less
+     the fee; of those that have, the largest stays. Where none has
+     room, a new channel is opened for it (`MERGE_NEW_CHANNEL=false`
+     leaves that way out), sized as the old channels added together,
+     never more than `MAX_CHANNEL_SATS`. The fee: the mining fee of
+     each close of a channel this box opened (LND's 6-block rate
+     times `MERGE_CLOSE_VBYTES`, fixed in the quote), the merge fee
+     (`MERGE_FEE_SATS`, zero unless set, may be negative; the whole
+     fee never goes under zero) and, for a new channel, the opening
+     fee at the listed price. On `POST /v1/merge/start` the wallet
+     gives a payment hash whose preimage only it holds; this box
+     makes a HOLD invoice on that hash for what moves, and the
+     wallet pays it out of the channels that are to close. When LND
+     holds all of it, this box pays the wallet what moves less the
+     fee, on the same hash, through ONE channel: the one that stays,
+     or the one it opens. The wallet's take gives the preimage that
+     settles the hold invoice. The wallet then closes the other
+     channels; this box closes none. It never cancels the hold
+     invoice while its own payment may still succeed, never pays
+     through a channel that is to close, and never pays when a shard
+     came through a channel not named to close. The delivery has one
+     option for it (`only`): that channel, or the payment is
+     refused. The journal's lines are marked `[MERGE]`; the
+     Console's pane shows them and does not act. It uses no LND call
+     the key does not already have (MACAROON.md).
+     What keeps a merge waiting (0.160.0), each in its own words in
+     the answer: fewer than two channels; a channel THIS BOX is
+     opening to the wallet right now; a channel this box is giving
+     up; a payment still on its way; the wallet not connected or a
+     channel not active; no fee rate; LND's pending list not
+     readable. An opening the WALLET started does not keep it
+     waiting (LND keeps such a record for about two weeks after a
+     wallet gave the opening up; a wallet that holds one refuses by
+     itself), and neither does a closing channel. The answer carries
+     `pending` (how many this box is opening, how many the wallet is
+     opening, how many are closing). Every plan or start that gives
+     no merge writes one journal line with the reason and those
+     three counts.
+   - Register, a changed amount (0.158.0): a payor who goes back, changes
+     the amount and asks for an invoice again under the same rate stamp,
+     while the first invoice is still unpaid, gets a new invoice at the
+     same agreed rate. This box takes the first request back — it is
+     no longer told to the shop's Register, and its invoice is
+     cancelled at LND — and the Register is told the new amount.
+     Before 0.158.0 that second request was a plain one and the
+     Register went on showing the first amount. Only an unpaid
+     request is ever taken back: a stamp whose invoice a payment has
+     arrived on, or whose invoice has ended, is spent as before, and
+     a request under it is a plain one. Nothing is refused over it.
+   - A code that takes no shards, paid whole (0.157.0, `whole.js`; off
+     unless `WHOLE_ENABLED=true`): a wallet whose payment has to go in
+     shards meets an invoice that takes one payment only. It asks
+     this box for a quote (`POST /v1/whole/quote`, signed by its node
+     key, or `lijox.whole_quote` inside the Lightning connection).
+     This box asks its LND for a route that carries the amount in ONE
+     piece and answers with its fee (that route's fee plus this box's
+     own policy on the channel the route leaves by) and a HOLD
+     invoice of its LND on the payee's own payment hash, for the
+     amount plus the fee. The wallet pays the hold invoice in shards.
+     When LND holds all of it, this box pays the payee's invoice in
+     one piece (`max_parts: 1`), inside the route fee it quoted; that
+     payment's preimage settles the hold invoice. Not paid: the hold
+     invoice is cancelled and the shards go back. It never cancels
+     while a payment LND still owns may succeed, never pays more than
+     LND holds under the hash, and counts the outgoing lock time from
+     the shard that ends first, less `WHOLE_MARGIN_BLOCKS`. Only for
+     wallets that have a channel here. The journal's lines are marked
+     `[WHOLE]`; the Console's pane shows them and does not act. It
+     uses no LND call the key does not already have (MACAROON.md).
    - Wallet trusts LSP (0.124.0): for a wallet that announces it
      (init feature bit 261 — LiJ engine v363+), a JIT channel's
      funding transaction is built and signed from your LND wallet but

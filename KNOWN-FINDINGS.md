@@ -1567,3 +1567,164 @@ an NWC key (the wallet's message is encrypted to the adapter's memory key before
 NOT TESTED AT RELEASE: on a box (the tests run the real relay against stand-ins for LND); under Docker; what apport
 does with a dump of the adapter when `CoredumpFilter=0` is set (the ride's own test); Nostr apps other than Nostur
 on an empty preimage.
+
+**0.156.0.** Register — the payor's own figure. (The operator, 2026-12-20: with a LiJ wallet paying, the fiat amount
+typed or shown on the payor's wallet "is sent through to the Register to be displayed on the screen while it is waiting
+for payment … with a check at the Register device to ensure it is within tolerance"; 2026-12-21: "does not change the
+sats that are sent, only their fiat reflection".)
+WHAT WAS SEEN: a payor's wallet works out the sats from the figure typed at ITS provider's rate; the shop's Register
+shows the invoice's msats at the rate THIS provider stamped. Two rates, so the two screens could differ by one smallest
+unit (the operator's test of 12-20: equal on the first payment, $0.01 apart on the second).
+WHAT 0.156.0 DOES: a Register callback takes two more parameters beside `amount`: `payer_code` and `payer_units` — the
+figure the payor's own screen shows, in whole smallest units. Under a standing stamp, and only when the code is the
+stamp's own currency and the figure is 1 to 15 digits and not zero, it is kept on the record as `payer_units` and
+handed to the shop's Register on the two owner-only routes it already reads. The Register answer says
+`payerUnitsAllowed: true` where a rate is offered.
+WHAT IT DOES NOT DO, and this is the rule: the invoice, its msats, its life, the stamp's one use and this provider's
+own `units` are exactly as before. The figure is the payor's word, not this provider's: it is not checked against the
+rate here. The shop's Register decides whether to show it (LiJ: only within its own tolerance of this provider's
+figure). A plain request, a used or changed stamp, another currency, a figure that is not whole units: nothing is
+kept, and NOTHING IS REFUSED over it.
+WHAT A PROVIDER NOW HOLDS THAT IT DID NOT: for a Register request whose payor's wallet sends it, the amount that
+payor's screen showed, in the shop's currency — beside the msats and the provider's own figure it already held, for as
+long as the record lives. Nothing that names the payor.
+
+**0.157.0.** A code that takes no shards — this provider pays it whole. (The operator, 2026-12-20: a payment to a
+point-of-sale terminal that had to go in shards was refused; "the node provides a new invoice to the wallet to pay …
+the Node … receives the full amount and turns around and pays the original … PoS in a single amount" — "Build it.";
+2026-12-22: "I agree with #3 fee proposal".)
+WHAT WAS SEEN: the refusal is the wallet's own, made before anything is sent — the amount does not fit its largest
+channel in one piece, and the invoice does not say the payee takes a payment in parts. The invoice itself stays
+payable until it runs out.
+WHAT 0.157.0 DOES (whole.js, off unless WHOLE_ENABLED=true): on the wallet's signed request this box reads the invoice,
+asks its LND for a route that carries the amount in ONE piece, and answers with a fee (the route's fee plus this box's
+own policy on the channel the route leaves by, in whole sats) and a hold invoice of its LND on the SAME payment hash
+for the amount plus the fee. The wallet pays that in shards. When LND holds all of it, this box pays the payee's
+invoice in one piece inside the route fee quoted; the payment's preimage settles the hold invoice. Not paid: the hold
+invoice is cancelled and the shards go back.
+THE RULES IT KEEPS: (1) the hold invoice is never cancelled while a payment LND still owns may succeed — a payment
+with no final word is asked for in LND's own list every 5 s; (2) "never started" is concluded only from two reads of
+that list that find nothing, the first not before 90 s after the send; a list that could not be read concludes
+nothing; (3) the send is `max_parts: 1`, with a fee limit that is the smaller of the route fee quoted and what LND
+holds over the amount; (4) the outgoing lock time is counted from the shard that ends FIRST, less the margin (80
+blocks unless set, never under 40); (5) the invoice is read again at the moment of paying and must be the hash and the
+amount quoted; (6) a paid payment whose settle fails is settled again every 15 s with the preimage kept on disk; (7)
+the record says "paying" on disk before LND is asked to send.
+WHAT CAN STILL GO WRONG, said plainly: a hold invoice that LND itself lets go while the payment to the payee is out
+(the margin is there so that it does not) leaves this box having paid without collecting. The record then says LOST,
+the journal says so in capitals, and the record is never pruned. Not seen; not provable away.
+WHAT A PROVIDER NOW HOLDS THAT IT DID NOT: the text of an invoice its wallet could not pay, the payee's node key and
+the amount, for 30 days after the payment ends, and until the adapter's next start or next such payment after
+that (DATA_DIR/whole/). It is the payer the payee's side sees.
+NOT IN THIS RELEASE: a line on the signed registry record (the capability is on /health and /lsps2/get_info, as
+Lightning pays on-chain is); a price of its own for the service.
+
+**0.158.0.** Register — a changed amount takes the place of the first unpaid request. (The operator, 2026-12-23, from
+the field: "When trying to send a new amount while the Waiting for payment was displayed it would not advance."
+2026-12-24, on "the provider cancels the first unpaid invoice, makes the new one at the same rate, and tells the
+Register the new amount": "agreed. Go ahead.")
+WHAT WAS READ: a rate stamp was good for ONE invoice (register-mode-plan-v2.1 §2). A payor's wallet that had asked for
+an invoice (the Review), then went back, changed the amount and asked again, handed in the same stamp. The stamp read
+"already used", so the second request was a plain one: no agreed rate, no record for the shop's Register. The Register
+went on showing the first amount until that invoice ended, ten minutes later.
+WHAT IT DOES NOW: the same stamp with another amount, while its invoice is still unpaid and alive, keeps the agreed
+rate. A new invoice is made as every Register invoice is (ten minutes), its record written, and THEN the first request
+is taken back: its entry is written off as replaced (so the Register's list no longer carries it) and its invoice is
+cancelled at LND. The same stamp with the same amount still returns the same invoice. A stamp is spent, as before, once
+a payment has ARRIVED on its invoice (held, being delivered or paid) or its invoice has ended; "its invoice" is the
+newest made under the stamp.
+THE ORDER THAT MAKES IT SAFE (register-replace.test.js a4, d2, d3): the first entry leaves 'reserved' in the same step
+as the check that it is still unpaid, BEFORE LND is asked to cancel anything. The watcher starts a delivery to the
+wallet only from 'reserved', so from that step on nothing is delivered on the first hash, whatever arrives on it —
+also when the watcher's own read of LND was under way at that moment. An entry a payment has already arrived on is not
+touched: that payment goes its way and the new invoice stands beside it.
+WHAT CAN STILL HAPPEN: LND's cancel is asked up to four times (0, 3, 9 and 18 seconds). If all four fail, or the
+adapter is restarted between the writing off and the cancel, the first invoice stays payable at LND until its ten
+minutes end, with nothing delivering on it and nothing watching it. A payor who paid THAT invoice in that time (their
+wallet has moved on to the new one) would have the payment held at LND with nobody to settle or cancel it. LND gives a
+held payment back by itself only some blocks before that payment's own time limit — hours, not minutes (LND's
+behaviour as known; NOT READ in LND's code for this release). No sats are lost and the shop is not paid twice. The
+journal says the failed cancel as an error with the whole hash, so the operator can cancel that invoice by hand. Not
+seen.
+WHAT IT COSTS THE POOL: each replaced request uses one more of the wallet's registered hashes, as every plain request
+already did; the mint limit per address (60 a minute) stands in front of both.
+NOT SEEN: on a phone; a payment arriving on the first invoice in the same moment as the replacing, against a real LND
+(read: a hold invoice cancelled with a payment held gives that payment back).
+
+**0.159.0.** Several channels with this provider, made into one. (The operator, 2026-12-20: "a wallet user option to
+collapse multiple channels with a Provider into a single channel"; 2026-12-23: "Why not merge into A?  Saves a new
+channel step."; 2026-12-24: "Agreed to build into an existing channel and at the same time build into a new channel
+now, too.  Adapter is set for on … and should default to on.")
+WHAT 0.159.0 DOES (merge.js, on unless MERGE_ENABLED=false): the wallet gives a payment hash whose preimage only it
+holds. This box makes a hold invoice on it for M, everything the wallet can send out of the channels that are to close;
+the wallet pays it out of those channels. With all of M held, this box pays the wallet M less the fee on the SAME hash
+through ONE channel — the one that stays, or one opened for it. The wallet takes that payment by giving the preimage;
+the preimage settles the hold invoice. Neither side can end with both amounts: one secret does both. The wallet then
+closes the other channels in agreement. This box closes none.
+THE ONE CHANGE TO THE DELIVERY (deliverToWallet): an option `only`, set by a merge and by nothing else. { channelPoint }:
+that channel carries the payment, or it is REFUSED (not listed, or without the room) — never another channel, never
+parts, never a channel opened. { newChannelSats }: a channel is opened now at that size and it alone carries the
+payment; if it does not list, or the open gave no funding point, the answer is "retry" and nothing is sent. Why it is
+needed: the delivery picks the wallet's channel with the most room, and that need not be the channel that stays — a
+merge delivered the usual way could put the sats into a channel that is about to close. (CORRECTED in 0.160.0. This
+read: "the moment the wallet has sent out of a channel that channel has the most room". That was wrong: while this box
+only HOLDS the wallet's shards they are not on its side of those channels, so those channels have no more room than
+before.)
+Two lines of the function changed (the names it takes; the size of the open), the rest is added; without `only` every line
+runs as in 0.158.0 (deliver-only.test.js runs the function's own text both ways).
+WHAT IT NEVER DOES: cancel the hold invoice while its payment to the wallet may still succeed — after a hard timeout, a
+rejection by LND (its words are not parsed), or a call that broke, only LND's own list decides: SUCCEEDED settles,
+FAILED gives back, no payment listed 90 s after the send on two reads gives back, a list that cannot be read is waited
+for. Pay when a shard came through a channel that is not one of those to close. Pay with less lock time left on the
+shards than its own payment's 80 blocks plus the margin. Open a second channel beside one this merge already opened
+(asked again, it uses a channel that has listed since, or waits for one that is opening).
+THE SIZE OF A NEW CHANNEL: the old channels' sizes added together, never under what the sizing law gives for the amount,
+never over MAX_CHANNEL_SATS; a balance that needs more is refused ("too large for one channel here"). The reserve
+check, the guard and "one open per wallet at a time" stand in front of it as for every open.
+THE FEE: for each close of a channel this box opened, LND's 6-block rate times MERGE_CLOSE_VBYTES (200) — fixed in the
+quote; what the close then costs more or less is this box's. NOT READ in LND's code: the fee LND agrees to for a close
+the wallet starts on a channel this box opened. The merge fee: MERGE_FEE_SATS. A new channel: the opening fee at the
+listed price, booked among the opening fees; the rest is the PL's "merge fees".
+WHAT CAN STILL HAPPEN: a wallet that takes the payment and then closes nothing keeps several channels, the old ones
+holding only its reserve — nothing is lost on either side. A new channel opened for a merge whose payment then fails is
+handled as every such open is (a held funding is abandoned; the guard counts it). The fixed close figure can be under
+the real fee when fees rise between the merge and the closes.
+NOT IN THIS RELEASE: the wallet's side (engine and page) — until they are out nothing asks these routes. A line on the
+signed registry record (the capability is on /health and /lsps2/get_info).
+NOT SEEN: any of it against a real LND or a wallet. In particular: LND keeping to the named channel on a route it sends
+itself (the route names the channel; deliverToWallet has always sent that way); one payment carrying a channel's whole
+balance into another; the wallet's engine taking a payment on a hash it is itself paying out on.
+
+**0.160.0.** Merge — what keeps a merge waiting, each reason in its own words. (The operator's first field test,
+2026-12-26: two channels of long standing with nothing closing, and the wallet read "A channel with … is opening or
+closing." On the repair: "For the fixes, go ahead with all three.")
+WHAT WAS FOUND: 0.159.0 refused a merge when LND's pending list held ANY channel with the wallet, and gave three
+different reasons the one sentence "a channel with this wallet is opening or closing" (a pending channel; a pending
+list that could not be read; a channel this box is abandoning). In the field the pending channel was an OPENING THE
+WALLET ITSELF HAD STARTED about two weeks before: its funding transaction never confirmed, and the wallet no longer
+held it. LND keeps the record of an opening the other side started for 2,016 blocks without a confirmation (LND's
+behaviour as documented; NOT READ in LND's code for this release). Nothing was written to the journal for a refused
+plan, so the box could not say why.
+WHAT 0.160.0 DOES: (1) LND's pending channels with the wallet are counted BY KIND — this box is opening; the wallet is
+opening (LND says the other side started it: `initiator` = `INITIATOR_REMOTE`); closing (waiting, by force, the old
+kind). ONLY A CHANNEL THIS BOX IS OPENING keeps a merge waiting. An opening the wallet started is the wallet's to judge
+— a wallet that holds one refuses by itself. A closing channel is out of Lightning already. (2) Each reason has its
+own words: "this provider is opening a channel to this wallet", "this provider is giving up a channel with this
+wallet", "this provider cannot read its pending channels right now". (3) The plan's answer carries `pending` (the
+three counts, or null when the list could not be read). (4) ONE JOURNAL LINE for every plan or start that gives no
+merge: `[MERGE] plan for <wallet>…: REFUSED — <reason> · N channel(s) listed · pending with this wallet: a this box is
+opening, b the wallet is opening, c closing` (or `no way fits — …` with each way's reason). (5) Way "new", asked again:
+only a channel this box is opening is waited for — never an opening the wallet started.
+WHAT A WALLET ON AN OLDER PAGE SEES: a page that knows only the old sentence shows a new reason in brackets after
+"cannot merge your channels right now".
+WHAT CAN STILL HAPPEN: an opening the wallet started that DOES confirm during a merge becomes one more channel beside
+the merged one — nothing is lost, and the wallet can merge again. An opening LND lists without saying who started it
+counts as this box's and keeps the merge waiting.
+ALSO CORRECTED: the reason given for the delivery's option `only` — in the comment in the delivery and in the 0.159.0
+entry above. The code of the delivery is unchanged (deliver-only.test.js; the release check holds the function against
+0.159.0's but for that comment).
+NOT SEEN: on a phone or against a real LND. SEEN: the field names the count reads, in one box's `lncli
+pendingchannels` output (`pending_open_channels[].channel.remote_node_pub` and `.initiator`).
+RUN SINCE (the operator's report, 2026-12-26, with 0.160.0 on two providers): a merge carried through on a phone
+against a real LND. Not known from the report: which way it took (into a channel the wallet had, or a new one).
+NOT RUN: three channels; a wallet closed in the middle of a merge.

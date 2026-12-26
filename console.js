@@ -301,6 +301,33 @@ function render(d){
     var endedHtml=(op.ended&&op.ended.length)?'<details><summary class="dim">'+fmt(op.ended.length)+' ended</summary><div class="tbl"><table>'+head+op.ended.map(tr).join('')+'</table></div></details>':'';
     var refused=(op.boot_refused&&op.boot_refused.length)?'<div class="warn">'+fmt(op.boot_refused.length)+' record(s) on disk failed their HMAC at boot and are ignored: '+op.boot_refused.map(function(h){return idc(h,12)}).join(' ')+'</div>':'';
     setPane('float',rows+'<div class="mt8"><b>Open payments</b></div>'+openHtml+endedHtml+refused)}
+  var wh=d.whole;   /* 0.157.0: a code that takes no shards, paid whole by this provider — this pane shows, it does not act */
+  if(!wh){setPane('whole','<span class="dim">no report (module not loaded)</span>')}else{
+    var ws=wh.settings||{};
+    var wWord=function(x){return {quoted:'quoted \u00b7 waiting for the shards',paying:'paying the payee',settling:'paid \u00b7 settling',done:'paid whole',not_paid:'not paid \u00b7 given back',expired:'expired unpaid',cancelled:'cancelled by the wallet',lost:'LOST \u2014 PAID AND NOT COLLECTED'}[x]||x};
+    var wRows=kv([
+      ['offered',(wh.enabled?(wh.ready?'<span class="ok">yes</span>':'<span class="warn">no \u2014 this box\u2019s LND key may not call '+esc((wh.key_missing||[]).join(', ')||'its four calls (not tried yet)')+'</span>'):'<span class="warn">no \u2014 new quotes off; open ones run to their end</span>')+' <span class="dim">WHOLE_ENABLED</span>',1],
+      ['limits','up to '+fmt(ws.max_sats)+' sats \u00b7 '+fmt(wh.open?wh.open.length:0)+' of '+fmt(ws.max_open)+' open \u00b7 '+fmt(ws.max_open_wallet)+' for one wallet',1],
+      ['lock time',fmt(ws.lock_blocks)+' blocks asked of the wallet\u2019s shards \u00b7 '+fmt(ws.margin_blocks)+' kept between the end of the payment to the payee and theirs',1],
+      ['so far',fmt(wh.paid)+' paid whole \u00b7 '+fmt(wh.not_paid)+' not paid (given back) \u00b7 '+fmt(Math.floor((wh.kept_msat||0)/1000))+' sats kept after the routes\u2019 cost'+(wh.lost?' \u00b7 <span class="warn">'+fmt(wh.lost)+' LOST \u2014 read the journal ([WHOLE])</span>':''),1]
+    ]);
+    var wTr=function(x){return '<tr><td class="mono">'+idc(x.payment_hash,12)+'</td><td>'+esc(wWord(x.state))+'</td><td class="n">'+fmt(Math.floor(Number(x.amount_msat||0)/1000))+'</td><td class="n">'+fmt(Math.floor(Number(x.fee_msat||0)/1000))+'</td><td class="n">'+(x.fee_spent_msat==null?'':fmt(Math.ceil(Number(x.fee_spent_msat)/1000)))+'</td><td class="mono">'+idc(x.wallet,10)+'</td><td class="mono">'+idc(x.payee,10)+'</td><td>'+ago(x.quoted_at)+'</td><td>'+esc(x.end_reason||x.settle_error||x.pay_note||'')+'</td></tr>'};
+    var wHead='<tr><th>hash</th><th>state</th><th class="n">to the payee</th><th class="n">fee</th><th class="n">route cost</th><th>wallet</th><th>payee</th><th>quoted</th><th></th></tr>';
+    setPane('whole',wRows+'<div class="mt8"><b>Open</b></div>'+((wh.open&&wh.open.length)?'<div class="tbl"><table>'+wHead+wh.open.map(wTr).join('')+'</table></div>':'<div class="dim">none open</div>')+((wh.ended&&wh.ended.length)?'<details><summary class="dim">'+fmt(wh.ended.length)+' ended</summary><div class="tbl"><table>'+wHead+wh.ended.map(wTr).join('')+'</table></div></details>':''))}
+  var mg=d.merge;   /* 0.159.0: several channels with this provider, made into one — this pane shows, it does not act */
+  if(!mg){setPane('merge','<span class="dim">no report (module not loaded)</span>')}else{
+    var ms=mg.settings||{};
+    var mWord=function(x){return {quoted:'started \u00b7 waiting for the shards',paying:'paying the wallet',settling:'paid \u00b7 settling',done:'merged',not_paid:'not merged \u00b7 given back',expired:'ended \u00b7 no shards came',cancelled:'cancelled by the wallet',lost:'LOST \u2014 PAID AND NOT COLLECTED'}[x]||x};
+    var mRows=kv([
+      ['offered',(mg.enabled?(mg.ready?'<span class="ok">yes</span>':'<span class="warn">no \u2014 this box\u2019s LND key may not call '+esc((mg.key_missing||[]).join(', ')||'its one call (not tried yet)')+'</span>'):'<span class="warn">no \u2014 new merges off; open ones run to their end</span>')+' <span class="dim">MERGE_ENABLED</span>',1],
+      ['ways','into a channel the wallet has: yes \u00b7 into a new channel: '+(ms.new_channel?'yes':'no')+' <span class="dim">MERGE_NEW_CHANNEL</span>',1],
+      ['fee','merge fee '+fmt(ms.fee_sats)+' sats \u00b7 a close counted as '+fmt(ms.close_vbytes)+' vB at LND\u2019s 6-block rate \u00b7 least delivered '+fmt(ms.least_sats)+' sats',1],
+      ['lock time',fmt(ms.lock_blocks)+' blocks asked of the wallet\u2019s shards \u00b7 '+fmt(ms.margin_blocks)+' kept between the end of the payment to the wallet and theirs',1],
+      ['so far',fmt(mg.merged)+' merged \u00b7 '+fmt(mg.not_merged)+' not merged (given back) \u00b7 '+fmt(Math.floor((mg.fees_msat||0)/1000))+' sats in fees'+(mg.lost?' \u00b7 <span class="warn">'+fmt(mg.lost)+' LOST \u2014 read the journal ([MERGE])</span>':''),1]
+    ]);
+    var mTr=function(x){return '<tr><td class="mono">'+idc(x.payment_hash,12)+'</td><td>'+esc(mWord(x.state))+'</td><td>'+(x.way==='new'?'new channel \u00b7 '+fmt(x.size_sats)+' sats':'into <span class="mono">'+idc(x.stay,10)+'</span>')+'</td><td class="n">'+fmt((x.close||[]).length)+'</td><td class="n">'+fmt(Math.floor(Number(x.amount_msat||0)/1000))+'</td><td class="n">'+fmt(Math.floor(Number(x.fee_msat||0)/1000))+'</td><td class="n">'+fmt(Math.floor(Number(x.deliver_msat||0)/1000))+'</td><td class="mono">'+idc(x.wallet,10)+'</td><td>'+ago(x.quoted_at)+'</td><td>'+esc(x.end_reason||x.settle_error||x.pay_note||'')+'</td></tr>'};
+    var mHead='<tr><th>hash</th><th>state</th><th>way</th><th class="n">closes</th><th class="n">out of them</th><th class="n">fee</th><th class="n">to the wallet</th><th>wallet</th><th>started</th><th></th></tr>';
+    setPane('merge',mRows+'<div class="mt8"><b>Open</b></div>'+((mg.open&&mg.open.length)?'<div class="tbl"><table>'+mHead+mg.open.map(mTr).join('')+'</table></div>':'<div class="dim">none open</div>')+((mg.ended&&mg.ended.length)?'<details><summary class="dim">'+fmt(mg.ended.length)+' ended</summary><div class="tbl"><table>'+mHead+mg.ended.map(mTr).join('')+'</table></div></details>':''))}
   var b=d.balances||{};
   var pr=b.principles||{};function cov(x){return x==null?'<span class="dim">n/a</span>':x.toFixed(1)+'\\u00d7'}
   var bx=b.boxes||{};function kpi(t,v,sub,cls){return '<div class="kpi '+(cls||'')+'"><div class="t">'+t+'</div><div class="v">'+v+'</div><div class="s">'+(sub||'')+'</div></div>'}
@@ -371,7 +398,7 @@ function sats(msat){return Math.round(Number(msat||0)/1000)}
 function fiat(satsN,rate){if(!rate)return '';var v=satsN/1e8*rate;return '<span class="dim">'+(v<0?'\\u2212':'')+'$'+Math.abs(v).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2})+'</span>'}
 function renderPL(r){
   var p=r.periods[plPeriod];var rate=r.rates_usd;
-  var rev=sats(p.routing_fee_msat)+sats(p.open_fee_msat)+sats(p.hold_fee_msat)+sats(p.onchain_pay_fee_msat||0)+sats(p.subs_fee_msat||0);   // 0.120.0: the provider's fees from Lightning pays on-chain
+  var rev=sats(p.routing_fee_msat)+sats(p.open_fee_msat)+sats(p.hold_fee_msat)+sats(p.onchain_pay_fee_msat||0)+sats(p.whole_fee_msat||0)+sats(p.merge_fee_msat||0)+sats(p.subs_fee_msat||0);   // 0.120.0: the provider's fees from Lightning pays on-chain
   var chain=p.chain_fee_open_sats+p.chain_fee_close_sats+p.chain_fee_sweep_sats+p.chain_fee_other_sats+(p.chain_fee_onchain_pay_sats||0);
   var cost=chain+sats(p.payment_fee_msat);var net=rev-cost;
   // 0.76.0 (DP): each line shows the sats that MOVED for it and the rate it earned or cost (fee \\u00f7 moved).
@@ -387,6 +414,8 @@ function renderPL(r){
    +row('channel-open fees',sats(p.open_fee_msat),sats(p.open_moved_msat),pct(sats(p.open_moved_fee_msat),sats(p.open_moved_msat),opPart),fmt(p.open_count)+' opens')
    +row('hold / LNURL fees',sats(p.hold_fee_msat),sats(p.hold_moved_msat),pct(sats(p.hold_moved_fee_msat),sats(p.hold_moved_msat),hdPart),fmt(p.hold_count)+' holds')
    +row('Lightning pays on-chain fees',sats(p.onchain_pay_fee_msat||0),sats(p.onchain_pay_moved_msat||0),pct(sats(p.onchain_pay_fee_msat||0),sats(p.onchain_pay_moved_msat||0)),fmt(p.onchain_pay_count||0)+' payments')
+   +row('pays a code whole fees',sats(p.whole_fee_msat||0),sats(p.whole_moved_msat||0),pct(sats(p.whole_fee_msat||0),sats(p.whole_moved_msat||0)),fmt(p.whole_count||0)+' payments')
+   +row('merge fees',sats(p.merge_fee_msat||0),sats(p.merge_moved_msat||0),pct(sats(p.merge_fee_msat||0),sats(p.merge_moved_msat||0)),fmt(p.merge_count||0)+' merges')
    +row('seller service fees',sats(p.subs_fee_msat||0),sats(p.subs_moved_msat||0),pct(sats(p.subs_fee_msat||0),sats(p.subs_moved_msat||0)),fmt(p.subs_count||0)+' payments')
    +row('revenue',rev,0,'','','tot')
    +'<tr><td class="h" colspan="6">Costs</td></tr>'
@@ -481,6 +510,8 @@ function pageConsole() {
 <section class="card"><h2>NWC</h2><div id="nwc"><div class="dim">\u2026</div></div></section>
 <section class="card"><h2>Not inside Lightning</h2><div id="notin"><div class="dim">\u2026</div></div></section>
 <section class="card"><h2>Float \u00b7 Lightning pays on-chain</h2><div id="float"><div class="dim">\u2026</div></div></section>
+<section class="card"><h2>Pays a code whole</h2><div id="whole"><div class="dim">\u2026</div></div></section>
+<section class="card"><h2>Merges channels</h2><div id="merge"><div class="dim">\u2026</div></div></section>
 <section class="card"><h2>Tower \u00b7 penalty transactions kept for wallets</h2><div id="tower"><div class="dim">\u2026</div></div></section>
 <section class="card"><h2>JIT funding \u00b7 wallet trusts LSP</h2><div id="jitfund"><div class="dim">\u2026</div></div></section>
 <section class="card" id="pl"><h2>PL</h2><div class="ctl"><input type="date" id="pldate"><span class="per"><button data-p="day" class="on">Day</button> <button data-p="mtd">MTD</button> <button data-p="ytd">YTD</button> <button data-p="ltd">LTD</button></span></div><div id="plbody"><div class="dim">\u2026</div></div></section>

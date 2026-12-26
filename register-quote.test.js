@@ -83,7 +83,7 @@ t('s2 the stamp\'s life is ten minutes; the key survives a restart; a lost key r
   { const r = q3.read(s.stamp); assert.strictEqual(r.ok, false); assert.match(r.why, /not signed by this provider/); }
 });
 
-t('d1 the callback\'s decision: a good stamp agrees the rate; the same stamp and msats while unpaid returns the same invoice; after it is paid, or with another amount, the stamp is spent — a plain request, never a refusal (v2.1 §2)', () => {
+t('d1 the callback\'s decision: a good stamp agrees the rate; the same stamp and msats while unpaid returns the same invoice; with ANOTHER amount while unpaid the rate stands and the first is to be replaced (0.158.0); after it is paid or ended the stamp is spent — a plain request, never a refusal (v2.1 §2)', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rq-')); let now = 1_800_000_000_000;
   const q = RQ.createRegisterQuote({ dataDir: dir, now: () => now });
   const nowS = () => Math.floor(now / 1000);
@@ -97,13 +97,61 @@ t('d1 the callback\'s decision: a good stamp agrees the rate; the same stamp and
   const d2 = q.decide({ stampText: s.stamp, name: 'shop', amountRaw: '8533334', entries, nowS: nowS() });
   assert.strictEqual(d2.same, entries[0], 'the retry gets the same invoice'); assert.strictEqual(d2.quote, null);
   const d3 = q.decide({ stampText: s.stamp, name: 'shop', amountRaw: '9000000', entries, nowS: nowS() });
-  assert.strictEqual(d3.same, null); assert.strictEqual(d3.quote, null); assert.strictEqual(d3.why, 'already used'); assert.strictEqual(d3.amt, 9000000n, 'another amount: a plain request for that amount');
+  // 0.158.0 (the operator, 2026-12-24 "agreed. Go ahead."): another amount while the first is unpaid — the rate stands, the first is to be replaced
+  assert.strictEqual(d3.same, null); assert.ok(d3.quote, 'the agreed rate stands'); assert.strictEqual(d3.quote.multiplier, '6666.667'); assert.strictEqual(d3.quote.id, d1.quote.id); assert.strictEqual(d3.why, ''); assert.strictEqual(d3.amt, 9000000n); assert.strictEqual(d3.replace, entries[0], 'the first unpaid request is the one to take back');
+  assert.strictEqual(d1.replace, null); assert.strictEqual(d2.replace, null, 'the same amount again replaces nothing');
   entries[0].status = 'settled';
   const d4 = q.decide({ stampText: s.stamp, name: 'shop', amountRaw: '8533334', entries, nowS: nowS() });
-  assert.strictEqual(d4.same, null, 'a PAID invoice is never handed out again (the v2 gap)'); assert.strictEqual(d4.quote, null); assert.strictEqual(d4.why, 'already used'); assert.strictEqual(d4.amt, 8533334n);
+  assert.strictEqual(d4.same, null, 'a PAID invoice is never handed out again (the v2 gap)'); assert.strictEqual(d4.quote, null); assert.strictEqual(d4.why, 'already used'); assert.strictEqual(d4.amt, 8533334n); assert.strictEqual(d4.replace, null);
+  const d4b = q.decide({ stampText: s.stamp, name: 'shop', amountRaw: '9000000', entries, nowS: nowS() });
+  assert.strictEqual(d4b.quote, null, 'a PAID sale is never replaced: another amount after it is a plain request'); assert.strictEqual(d4b.replace, null); assert.strictEqual(d4b.why, 'already used'); assert.strictEqual(d4b.amt, 9000000n);
   entries[0].status = 'reserved'; now += 601_000;
   const d5 = q.decide({ stampText: s.stamp, name: 'shop', amountRaw: '8533334', entries, nowS: nowS() });
-  assert.strictEqual(d5.same, null, 'an invoice past its ten minutes is not handed out again'); assert.strictEqual(d5.quote, null);
+  assert.strictEqual(d5.same, null, 'an invoice past its ten minutes is not handed out again'); assert.strictEqual(d5.quote, null); assert.strictEqual(d5.replace, null);
+});
+
+t('d1b 0.158.0 — a new amount under the same stamp: only an UNPAID, live invoice is replaced; the newest made under the stamp is "its invoice"; a payment that has arrived, a chit, an ended or a burned one leave the stamp spent', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rq-')); let now = 1_800_000_000_000;
+  const q = RQ.createRegisterQuote({ dataDir: dir, now: () => now });
+  const nowS = () => Math.floor(now / 1000);
+  const s = q.make({ name: 'shop', code: 'USD', milli: 21869300n, decimals: 2 });
+  const s2 = q.make({ name: 'shop', code: 'USD', milli: 21869300n, decimals: 2 });
+  const id = q.read(s.stamp).id, id2 = q.read(s2.stamp).id;
+  const D = (amountRaw, entries, stamp) => q.decide({ stampText: stamp || s.stamp, name: 'shop', amountRaw, entries, nowS: nowS() });
+  const first = { hash: 'a1'.repeat(32), status: 'reserved', pr: 'lnbc1first', register: { stamp_id: id, invoice_msat: '13083000', at: now, exp_s: nowS() + 600 } };
+  const other = { hash: 'c3'.repeat(32), status: 'reserved', pr: 'lnbc1other', register: { stamp_id: id2, invoice_msat: '5000000', at: now + 5, exp_s: nowS() + 600 } };
+  const free = { hash: 'ff'.repeat(32), status: 'free' };
+  // every status a payment has reached, and every ended one: the stamp is spent — no replacing, whatever the amount
+  for (const st of ['accepted', 'settle_pending', 'settled', 'paid_unsettled', 'chit', 'burned', 'expired']) {
+    const e = Object.assign({}, first, { status: st });
+    const r = D('21869300', [free, e, other]);
+    assert.strictEqual(r.replace, null, st + ': not replaced'); assert.strictEqual(r.quote, null, st + ': a plain request'); assert.strictEqual(r.why, 'already used'); assert.strictEqual(r.same, null); assert.strictEqual(r.amt, 21869300n);
+    const rs = D('13083000', [free, e, other]);
+    assert.strictEqual(rs.same, null, st + ': the same amount is not handed its old invoice either'); assert.strictEqual(rs.replace, null); assert.strictEqual(rs.quote, null);
+  }
+  // unpaid and live: replaced; the other stamp's request is not looked at
+  { const r = D('21869300', [free, first, other]); assert.strictEqual(r.replace, first); assert.ok(r.quote); assert.strictEqual(r.quote.id, id); assert.strictEqual(r.amt, 21869300n); }
+  { const r = D('2000.USD', [free, first, other]); assert.strictEqual(r.replace, first, 'an amount in the stamp\'s own currency: at the stamped rate, and it replaces'); assert.strictEqual(r.amt, 43738600n); assert.ok(r.quote); }
+  { const r = D('5000000', [free, first, other], s2.stamp); assert.strictEqual(r.same, other, 'the other stamp keeps its own invoice'); assert.strictEqual(r.replace, null); }
+  // no invoice text on the entry (its mint failed), or its ten minutes over: nothing to replace
+  { const r = D('21869300', [Object.assign({}, first, { pr: undefined })]); assert.strictEqual(r.replace, null); assert.strictEqual(r.quote, null); assert.strictEqual(r.why, 'already used'); }
+  { const r = D('21869300', [Object.assign({}, first, { register: Object.assign({}, first.register, { exp_s: nowS() }) })]); assert.strictEqual(r.replace, null); assert.strictEqual(r.quote, null); }
+  // an amount that cannot be read replaces nothing (the range check answers, as before)
+  { const r = D('nonsense', [first]); assert.strictEqual(r.amt, 0n); assert.strictEqual(r.replace, null); assert.strictEqual(r.quote, null); }
+  { const r = D('100.EUR', [first]); assert.strictEqual(r.replace, null, 'an amount in another currency was already a plain request'); assert.strictEqual(r.quote, null); assert.match(r.why, /another currency/); }
+  // after one replacement: the first is burned, the second is "its invoice" (the newest)
+  const gone = Object.assign({}, first, { status: 'burned', burn_reason: 'replaced: a new amount under the same Register stamp', replaced_by: 'b2'.repeat(32) });
+  const second = { hash: 'b2'.repeat(32), status: 'reserved', pr: 'lnbc1second', register: { stamp_id: id, invoice_msat: '21869300', at: now + 3000, exp_s: nowS() + 603, replaces: first.hash } };
+  for (const list of [[gone, second, other], [second, gone, other], [other, free, second, gone]]) {   // whatever the order of the pool
+    { const r = D('21869300', list); assert.strictEqual(r.same, second, 'the new amount again: the new invoice goes back'); assert.strictEqual(r.replace, null); }
+    { const r = D('13083000', list); assert.strictEqual(r.replace, second, 'back to the first amount: the second is replaced in its turn — never the burned first handed out again'); assert.strictEqual(r.same, null); assert.ok(r.quote); }
+    { const r = D('43738600', list); assert.strictEqual(r.replace, second); assert.ok(r.quote); }
+  }
+  // the second is paid: the stamp is spent, although an unpaid-looking older record exists
+  { const paid = Object.assign({}, second, { status: 'settled' }); const stale = Object.assign({}, first);   // (an older record still 'reserved' can only be one whose replacing did not happen — a payment arrived on it)
+    const r = D('13083000', [stale, paid]); assert.strictEqual(r.same, null, 'the older record is not "its invoice" any more'); assert.strictEqual(r.replace, null); assert.strictEqual(r.quote, null); assert.strictEqual(r.why, 'already used'); }
+  // two records made in the same millisecond: the later in the list is taken (a record never loses to an equal one before it)
+  { const twin = Object.assign({}, second, { register: Object.assign({}, second.register, { at: first.register.at }) }); const r = D('21869300', [first, twin]); assert.strictEqual(r.same, twin); }
 });
 
 // 0.127.1: the changed character is the FIRST of the signature — the last of its 22 carries only 2 of its 6 bits, so changing it
@@ -131,6 +179,16 @@ t('d3 LNURL PR #251\'s amount form: units.CODE at the stamped rate; another curr
   { const d = q.decide(Object.assign({ stampText: null, amountRaw: '1280.JPY' }, base)); assert.strictEqual(d.amt, RQ.msatsFor(1280n, RQ.multiplierMilli(15100000, 0))); assert.strictEqual(d.quote, null); }
   { const d = q.decide(Object.assign({ stampText: s.stamp, amountRaw: '100.XAU' }, base)); assert.strictEqual(d.amt, 0n); assert.strictEqual(d.quote, null); }
   { const d = q.decide(Object.assign({ stampText: s.stamp, amountRaw: 'nonsense' }, base)); assert.strictEqual(d.amt, 0n, 'no amount → the range check answers, as today'); }
+});
+
+t('p1 0.156.0 — the payor\'s own figure: the stamp\'s currency and whole smallest units, or nothing; never a change to the decision', () => {
+  assert.strictEqual(RQ.payerUnits('JPY', '1280', 'JPY'), '1280'); assert.strictEqual(RQ.payerUnits('jpy', '01280', 'JPY'), '1280');
+  assert.strictEqual(RQ.payerUnits('USD', '1280', 'JPY'), null); assert.strictEqual(RQ.payerUnits('JPY', '12.80', 'JPY'), null); assert.strictEqual(RQ.payerUnits('JPY', '0', 'JPY'), null); assert.strictEqual(RQ.payerUnits('JPY', null, 'JPY'), null);
+  const now = 1766000000000; const q = RQ.createRegisterQuote({ now: () => now });
+  const s = q.make({ name: 'shop', code: 'JPY', milli: 6666667n, decimals: 0 });
+  const d = q.decide({ stampText: s.stamp, name: 'shop', amountRaw: '8533334', entries: [], nowS: Math.floor(now / 1000), liveMilli: () => null });
+  assert.strictEqual(d.amt, 8533334n); assert.ok(d.quote); assert.strictEqual(RQ.unitsFor(d.amt, d.quote.milli), 1280n, 'the provider\'s own figure is its own arithmetic, whatever the payor says');
+  assert.strictEqual(RQ.payerUnits('JPY', '1281', d.quote.code), '1281');
 });
 
 console.log(`\n${pass} passed, ${failed} failed`);

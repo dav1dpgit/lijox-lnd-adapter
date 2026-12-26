@@ -423,6 +423,8 @@ const { startBridge } = require('./cooperative-chain-bridge');
 const { windowLimiter } = require('./wallet-limits');   // 0.96.0 (S58, proposal 1): the wallet checks' own limits
 const lnurlFetch = require('./lnurl-fetch');
 const { createOnchainPayRail } = require('./onchain-pay');
+const { createWholeRail } = require('./whole');   // 0.157.0: a code that takes no shards — this provider pays it whole
+const { createMergeRail } = require('./merge');   // 0.159.0: several channels with this provider, made into one
 const { readStateKit } = require('./state-kit-status');   // 0.123.0 (S66, the box recovery v0.1): the state kit's receipts for the Backups pane   // 0.120.0 (S66, DP "Go on Phase 1"): LIGHTNING PAYS ON-CHAIN — the provider's half (docs/design/onchain-pay/lightning-paying-onchain-v0.6.md in the wallet repo)
 const { createCoreRpc } = require('./core-rpc');             // 0.120.0: the float wallet's door — Bitcoin Core, a whitelisted RPC user, twelve commands   // 0.119.3 (S66, item 2): the provider fetches a payee's pay terms or invoice for a phone the payee's server refused
 const { tunnel: wsTunnel, findPeerOn } = require('./ws-tunnel');   // 0.96.0 (S58, proposals 2 and 3): the wallet's tunnel to LND
@@ -968,7 +970,7 @@ const MOVED_WEB_UNNAMED = { 'POST /v1/route/build': 'lijox.route_build', 'GET /v
 // NOT counted as web requests: GET /push/status/<hash> and GET /push/note/<hash>. They are public reads that a wallet
 // of ANOTHER provider makes here by design (the holder of a Push Key is asked by whoever holds the link); such a wallet
 // has no Lightning connection to this box, so its web request says nothing about an older wallet.
-const MOVED_WEB_QUERY_KEY = { 'GET /v1/onchain-pay/status': 'lijox.onchain_status', 'GET /push/receivable': 'lijox.push_receivable', 'GET /v1/jit-funding/status': 'lijox.funding_status' };   // 0.141.0 (F3b): the funding check
+const MOVED_WEB_QUERY_KEY = { 'GET /v1/onchain-pay/status': 'lijox.onchain_status', 'GET /push/receivable': 'lijox.push_receivable', 'GET /v1/whole/status': 'lijox.whole_status', 'GET /v1/merge/status': 'lijox.merge_status', 'GET /v1/jit-funding/status': 'lijox.funding_status' };   // 0.141.0 (F3b): the funding check
 // 0.141.0 (F3b): moved requests whose web form names its wallet as `client`. GET /lsps2/get_info is counted ONLY when
 // it names one: without a key it is the public read any wallet makes of a provider it is not connected to (a
 // provider's card), and that form stays.
@@ -1274,13 +1276,53 @@ if (offersLink.on()) {
   lijoxRpc.register('lijox.offer_invoice', (caller, params) => offersLink.rpc.invoice(caller.pubkey, params));
 }
 // (the end of the 0.150.0 registrations)
+// 0.157.0: the three requests of "this provider pays a code whole" (whole.js), each carried out by its web route's own code:
+//   lijox.whole_quote   = POST /v1/whole/quote    { payment_hash, invoice }
+//   lijox.whole_status  = GET  /v1/whole/status   this wallet's own payments
+//   lijox.whole_cancel  = POST /v1/whole/cancel   { payment_hash } — only before anything is paid
+lijoxRpc.register('lijox.whole_quote', (caller, params) => {
+  const p = plainParams(params); const h = p && hash64(p.payment_hash); if (!h) return BAD('payment_hash required (32 bytes hex)');
+  if (typeof p.invoice !== 'string' || !p.invoice || p.invoice.length > 4200) return BAD('invoice required');
+  return webForm.call(caller.pubkey, 'POST', '/v1/whole/quote', { client_pubkey: caller.pubkey, payment_hash: h, invoice: p.invoice });
+});
+lijoxRpc.register('lijox.whole_status', (caller) => webForm.call(caller.pubkey, 'GET', '/v1/whole/status', null, { client_pubkey: caller.pubkey }));
+lijoxRpc.register('lijox.whole_cancel', (caller, params) => {
+  const p = plainParams(params); const h = p && hash64(p.payment_hash); if (!h) return BAD('payment_hash required (32 bytes hex)');
+  return webForm.call(caller.pubkey, 'POST', '/v1/whole/cancel', { client_pubkey: caller.pubkey, payment_hash: h });
+});
+// (the end of the 0.157.0 registrations)
+// 0.159.0: the four requests of "several channels made into one" (merge.js), each carried out by its web route's own code:
+//   lijox.merge_quote   = POST /v1/merge/quote    { can_send: { channel point: msat } } — the plan; nothing is recorded
+//   lijox.merge_start   = POST /v1/merge/start    { payment_hash, payment_secret, way, stay, can_send, max_fee_msat } — the hold invoice
+//   lijox.merge_status  = GET  /v1/merge/status   this wallet's own merges
+//   lijox.merge_cancel  = POST /v1/merge/cancel   { payment_hash } — only before anything is paid
+const mergeSendMap = (v) => { if (!v || typeof v !== 'object' || Array.isArray(v)) return null; const ks = Object.keys(v); if (ks.length > 64) return null; const o = {}; for (const k of ks) { if (!/^[0-9a-f]{64}:[0-9]{1,5}$/.test(k) || !/^[0-9]{1,18}$/.test(String(v[k]))) return null; o[k] = String(v[k]); } return o; };
+lijoxRpc.register('lijox.merge_quote', (caller, params) => {
+  const p = plainParams(params); const cs = p && mergeSendMap(p.can_send); if (!cs) return BAD('can_send required: { channel point: msat }');
+  return webForm.call(caller.pubkey, 'POST', '/v1/merge/quote', { client_pubkey: caller.pubkey, can_send: cs });
+});
+lijoxRpc.register('lijox.merge_start', (caller, params) => {
+  const p = plainParams(params); const h = p && hash64(p.payment_hash); if (!h) return BAD('payment_hash required (32 bytes hex)');
+  const sec = hash64(p.payment_secret); if (!sec) return BAD('payment_secret required (32 bytes hex)');
+  const cs = mergeSendMap(p.can_send); if (!cs) return BAD('can_send required: { channel point: msat }');
+  if (p.way !== 'existing' && p.way !== 'new') return BAD('way required: existing or new');
+  if (p.way === 'existing' && !/^[0-9a-f]{64}:[0-9]{1,5}$/.test(String(p.stay || ''))) return BAD('stay required: the channel that stays');
+  if (!/^[0-9]{1,18}$/.test(String(p.max_fee_msat === undefined ? '' : p.max_fee_msat))) return BAD('max_fee_msat required');
+  return webForm.call(caller.pubkey, 'POST', '/v1/merge/start', { client_pubkey: caller.pubkey, payment_hash: h, payment_secret: sec, way: p.way, stay: p.way === 'existing' ? String(p.stay) : null, can_send: cs, max_fee_msat: String(p.max_fee_msat) });
+});
+lijoxRpc.register('lijox.merge_status', (caller) => webForm.call(caller.pubkey, 'GET', '/v1/merge/status', null, { client_pubkey: caller.pubkey }));
+lijoxRpc.register('lijox.merge_cancel', (caller, params) => {
+  const p = plainParams(params); const h = p && hash64(p.payment_hash); if (!h) return BAD('payment_hash required (32 bytes hex)');
+  return webForm.call(caller.pubkey, 'POST', '/v1/merge/cancel', { client_pubkey: caller.pubkey, payment_hash: h });
+});
+// (the end of the 0.159.0 registrations)
 // 0.142.0 (F5 — the plan's last step, built as a setting that is OFF until the operator turns it on): THE WEB FORM OF A
 // MOVED REQUEST CAN BE REFUSED. `movedWebForm` names the method a web request has inside the connection, or null. It
 // leaves out every route a wallet of ANOTHER provider asks here by design (a Push Key's status, note and cancel, a
 // chit's record, the kit holder, the tower) and GET /lsps2/get_info without a wallet's key. With LIJOX_WEB_FORMS=refuse
 // such a request is answered 426 and is not carried out. Until then it is served, and counted (form-counts.js) so the
 // operator can see when no wallet sends the old forms any more.
-const MOVED_WEB_BODY = { 'POST /client/prefs': 'lijox.prefs_set', 'POST /v1/route/report': 'lijox.route_report', 'POST /v1/lnurl/fetch': 'lijox.lnurl_fetch', 'POST /v1/onchain-pay/quote': 'lijox.onchain_quote', 'POST /v1/onchain-pay/open': 'lijox.onchain_open', 'POST /v1/onchain-pay/release': 'lijox.onchain_release', 'POST /push/lock': 'lijox.push_lock', 'POST /push/claim': 'lijox.push_claim', 'POST /lsps2/pending': 'lijox.pending', 'POST /lsps2/buy': 'lijox.jit_buy', 'POST /openintent': 'lijox.openintent', 'POST /v1/wake/schedule': 'lijox.wake_schedule' };
+const MOVED_WEB_BODY = { 'POST /client/prefs': 'lijox.prefs_set', 'POST /v1/route/report': 'lijox.route_report', 'POST /v1/lnurl/fetch': 'lijox.lnurl_fetch', 'POST /v1/onchain-pay/quote': 'lijox.onchain_quote', 'POST /v1/onchain-pay/open': 'lijox.onchain_open', 'POST /v1/onchain-pay/release': 'lijox.onchain_release', 'POST /v1/whole/quote': 'lijox.whole_quote', 'POST /v1/whole/cancel': 'lijox.whole_cancel', 'POST /v1/merge/quote': 'lijox.merge_quote', 'POST /v1/merge/start': 'lijox.merge_start', 'POST /v1/merge/cancel': 'lijox.merge_cancel', 'POST /push/lock': 'lijox.push_lock', 'POST /push/claim': 'lijox.push_claim', 'POST /lsps2/pending': 'lijox.pending', 'POST /lsps2/buy': 'lijox.jit_buy', 'POST /openintent': 'lijox.openintent', 'POST /v1/wake/schedule': 'lijox.wake_schedule' };
 const movedWebForm = (method, path, sp) => {
   const k = method + ' ' + path;
   if (MOVED_WEB_UNNAMED[k]) return MOVED_WEB_UNNAMED[k];
@@ -1621,6 +1663,66 @@ const onchainPay = createOnchainPayRail({
   webSeen: (body, pk, m) => { if (!webFormLib.callerOf(body)) formCounts.web(pk, m); },   // 0.139.0: a quote that came as a web request is counted with its wallet
   plRecord: (k, f) => plRecord(k, f), leaseTouch: (pk, s) => leaseTouch(pk, s), localPubkey: () => LOCAL_PUBKEY,
   network: 'bc',   // mainnet addresses — the UM890's chain (CONFIG is defined further down; the adapter has no testnet mode)
+});
+// 0.157.0 (S78 Wed 2026-12-23 — the operator's words: 12-20 "the node provides a new invoice to the wallet to pay … the
+// Node … receives the full amount and turns around and pays the original … PoS in a single amount" / "3. Build it.
+// Agreed."; 12-22 "I agree with #3 fee proposal"; the wallet repo's docs/design/payments-in-parts/
+// whole-via-provider-r1.md): A CODE THAT TAKES NO SHARDS — THIS PROVIDER PAYS IT WHOLE (whole.js). A hold invoice of
+// this box's LND on the payee's own payment hash, for the amount plus the fee; paid by the wallet in shards; the
+// payee's invoice then paid in ONE piece inside the route fee quoted; its preimage settles the hold invoice. Off
+// unless WHOLE_ENABLED=true. It needs no LND call this box's key does not already have (MACAROON.md).
+const whole = createWholeRail({
+  dataDir: DATA_DIR, env: process.env, log: (m) => console.log(m),
+  lndGet: (p) => lndGet(p), lndPost: (p, b) => lndPost(p, b), lndDelete: (p) => lndRequest('DELETE', p, null),
+  proofCheck: (fields, action, clientPk, recordId) => lnurlpAuthCheck(fields, action, clientPk, recordId),
+  carry: (req, fields) => webFormLib.carry(req, fields),
+  webSeen: (body, pk, m) => { if (!webFormLib.callerOf(body)) formCounts.web(pk, m); },
+  plRecord: (k, f) => plRecord(k, f), leaseTouch: (pk, s) => leaseTouch(pk, s), localPubkey: () => LOCAL_PUBKEY,
+  advertisedPpm: () => CONFIG.node.fee_ppm,
+});
+// 0.159.0 (S78 Thu 2026-12-24 — the operator's words: 12-20 "a wallet user option to collapse multiple channels with a
+// Provider into a single channel"; 12-24 "Agreed to build into an existing channel and at the same time build into a
+// new channel now, too. … should default to on."; the wallet repo's docs/design/channels/merge-channels-r4.md): SEVERAL
+// CHANNELS WITH THIS PROVIDER, MADE INTO ONE (merge.js). A hold invoice of this box's LND on a hash whose preimage only
+// the wallet holds, paid by the wallet out of the channels that are to close; then ONE payment to the wallet on the
+// same hash through ONE channel — the one that stays, or one opened for it — by deliverToWallet with `only`. The
+// wallet's take gives the preimage that settles the hold invoice. This box closes nothing: the wallet does. On unless
+// MERGE_ENABLED=false. It needs no LND call this box's key does not already have (MACAROON.md).
+async function mergeCanOpen(client, sizeSats) {
+  if (jitGuard.halted()) return { ok: false, reason: 'this provider is not opening channels right now' };
+  if (jitGuard.walletBlocked(client)) return { ok: false, reason: 'this provider is not opening channels for this wallet right now' };
+  if (deliverOpening.has(client)) return { ok: false, reason: 'a channel with this wallet is opening' };
+  if (!(await jitReserveOk(sizeSats + deliverReservedFundingSats(), 'merge'))) return { ok: false, reason: 'this provider cannot fund a channel of this size right now' };
+  return { ok: true };
+}
+// LND's pending channels with this wallet, counted by kind — a list LND cannot give throws. 0.160.0: by kind, because
+// only a channel THIS BOX is opening keeps a merge waiting (merge.js pendingOf). An opening is this box's unless LND
+// says the other side started it.
+async function mergePendingWithPeer(pubkey) {
+  const pk = String(pubkey || '').toLowerCase();
+  const r = await lndGet('/v1/channels/pending');
+  if (!r || typeof r !== 'object' || r.message) throw new Error('the pending channels could not be read');
+  const of = (list) => (Array.isArray(list) ? list : []).filter((x) => String((x.channel && x.channel.remote_node_pub) || '').toLowerCase() === pk);
+  const opening = of(r.pending_open_channels);
+  const byWallet = opening.filter((x) => String(x.channel.initiator || '') === 'INITIATOR_REMOTE').length;
+  return { opening_by_provider: opening.length - byWallet, opening_by_wallet: byWallet,
+    closing: of(r.waiting_close_channels).length + of(r.pending_force_closing_channels).length + of(r.pending_closing_channels).length };
+}
+const merge = createMergeRail({
+  dataDir: DATA_DIR, env: process.env, log: (m) => console.log(m),
+  lndGet: (p) => lndGet(p), lndPost: (p, b) => lndPost(p, b),
+  proofCheck: (fields, action, clientPk, recordId) => lnurlpAuthCheck(fields, action, clientPk, recordId),
+  carry: (req, fields) => webFormLib.carry(req, fields),
+  webSeen: (body, pk, m) => { if (!webFormLib.callerOf(body)) formCounts.web(pk, m); },
+  plRecord: (k, f) => plRecord(k, f), leaseTouch: (pk, s) => leaseTouch(pk, s), localPubkey: () => LOCAL_PUBKEY,
+  deliver: (a) => deliverToWallet(a),
+  roomMsat: (c) => channelRoomMsat(c), blocked: (cp) => jitFunding.isBlocked(cp),
+  openFeeMsat: (amountMsat, client) => channelOpenFeeMsat(amountMsat, client),
+  sizeForMsat: computeChannelSizeSats, maxChannelSats: () => CONFIG.channel.max_sats,   // the ONE sizing law, asked what size an amount needs — the merge opens nothing itself
+  canOpen: (client, sizeSats) => mergeCanOpen(client, sizeSats),
+  feeRateSatVb: async () => { const r = await lndGet('/v2/wallet/estimatefee/6').catch(() => null); const kw = Number(r && r.sat_per_kw); return kw > 0 ? Math.max(1, Math.ceil(kw * 4 / 100) / 10) : null; },
+  pendingWithPeer: (pk) => mergePendingWithPeer(pk), peerConnected: (pk) => isPeerConnected(pk),
+  hashInUse: (h) => !!lnurlpEntryByHash(h),
 });
 // 0.72.0 (S45 #10): the PL engine — fee ledger + daily snapshots (pl.js). Created
 // at boot next to the console; the fee-realization points below write through
@@ -2878,7 +2980,7 @@ function lnurlpRegisterCurrency(rec) {
 function lnurlpRegisterView(e) {
   const g = e && e.register; if (!g) return null;
   return { hash: e.hash, status: e.status, invoice_msat: String(g.invoice_msat), code: g.code, decimals: g.decimals, multiplier: g.multiplier, units: String(g.units), at: g.at, expires_s: g.exp_s || null,
-    delivered_msat: e.delivered_msat ? String(e.delivered_msat) : null, fee_kept_msat: e.fee_kept_msat ? String(e.fee_kept_msat) : null };
+    delivered_msat: e.delivered_msat ? String(e.delivered_msat) : null, fee_kept_msat: e.fee_kept_msat ? String(e.fee_kept_msat) : null, payer_units: g.payer_units ? String(g.payer_units) : null };   // 0.156.0: + payer_units — the payor's own figure, when its wallet sent one; the Register decides whether to show it
 }
 function lnurlpDisplayClean(t) {
   return String(t || '').normalize('NFC').replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, '').trim();
@@ -3269,7 +3371,7 @@ async function lnurlpProbeInflight(name, entry) {
 const deliverOpening = new Map();   // client pubkey → { at, sizeSats, tag, deadline: bool }
 const DELIVER_OPEN_HOLD_MS = 90000;
 function deliverReservedFundingSats() { let s = 0; for (const o of deliverOpening.values()) s += Number(o.sizeSats) || 0; return s; }
-async function deliverToWallet({ client, hashHex, secretHex, amountMsat, feeMsat: fixedFeeMsat, finalCltvDelta, tag, jitTag }) {
+async function deliverToWallet({ client, hashHex, secretHex, amountMsat, feeMsat: fixedFeeMsat, finalCltvDelta, tag, jitTag, only }) {
   let guardCp = '';   // 0.104.0: set when THIS call opened the channel; its payment's outcome is reported to the guard below
   let heldCp = '';    // 0.124.0: set when THIS call opened the channel with its funding HELD — paid → publish, failed → abandon
   let openedCp = '';  // 0.127.1: the funding point of the channel THIS call opened
@@ -3277,6 +3379,21 @@ async function deliverToWallet({ client, hashHex, secretHex, amountMsat, feeMsat
   const T = tag || 'deliver';
   let chan = await lnurlpClientChannel(client);
   let feeMsat = 0n;
+  // 0.159.0 (merge.js — r4 §8): `only` is set by a merge and by nothing else. ONE channel carries this payment, or it is
+  // refused: { channelPoint } = through THAT channel (not listed, or without the room → refuse; never another channel,
+  // never in parts, never a channel opened); { newChannelSats } = through a channel opened now at THAT size and no
+  // other. Why: the pick above takes the wallet's channel with the most room, and that need not be the channel that
+  // stays — the payment could go into a channel that is about to close. (0.160.0, corrected: this comment said a merge's
+  // own channels are full on this box's side the moment the wallet has sent out of them. They are not: while this box
+  // only HOLDS the wallet's shards, they are not on its side of those channels.)
+  if (only) {
+    if (only.channelPoint) {
+      chan = (await lnurlpClientChannels(client)).find((c) => c.channel_point === String(only.channelPoint)) || null;
+      if (!chan) return { kind: 'refuse', reason: 'the channel named for this payment is not listed' };
+      if (chan.room_msat < amt) return { kind: 'refuse', reason: 'the channel named for this payment lacks the room' };
+    } else if (Number.isSafeInteger(only.newChannelSats) && only.newChannelSats > 0) chan = null;
+    else return { kind: 'refuse', reason: 'only: neither a channel nor a size' };
+  }
   if (chan && deliverOpening.has(client)) deliverOpening.delete(client);   // 0.117.0 (F21): the channel is listed — whatever open we remembered is done
   // 0.127.0: no ONE channel has the room, but the wallet's channels together do → the payment goes in parts, one per
   // channel, under the one hash; nothing is opened and no fee is taken. A new channel only when the total is short.
@@ -3291,7 +3408,7 @@ async function deliverToWallet({ client, hashHex, secretHex, amountMsat, feeMsat
       console.warn(`[${T}]: ${amt} msat <= opening fee ${feeMsat} — refusing`);
       return { kind: 'refuse', reason: 'amount under opening fee' };
     }
-    const sizeSats = computeChannelSizeSats(String(amt));
+    const sizeSats = (only && only.newChannelSats) || computeChannelSizeSats(String(amt));   // 0.159.0: a merge's new channel has the size the merge names
     if (jitGuard.halted()) {   // 0.104.0: JIT is off after three wallets' funded-but-failed opens in 24 h, until released
       console.error(`[JIT-GUARD] JIT is OFF — no channel for ${client.slice(0,16)}… (${T}); release from the Console`);
       return { kind: 'refuse', reason: 'JIT opens are halted by the guard' };
@@ -3348,6 +3465,7 @@ async function deliverToWallet({ client, hashHex, secretHex, amountMsat, feeMsat
       chan = (openedCp ? _all.find((c) => c.channel_point === openedCp) : _all.find((c) => c.room_msat >= amt - feeMsat)) || null;
     }
     deliverOpening.delete(client);   // 0.117.0 (F21): the open call returned — listed or not, the next caller reads LND
+    if (only && chan && chan.channel_point !== openedCp) chan = null;   // 0.159.0: a merge's new channel is the one THIS call opened, or none
     if (!chan) {
       console.error(`[${T}]: opened channel never listed — retry`);
       if (heldCp) jitHeldFailed(heldCp, 'opened channel never listed');   // 0.124.0: a held channel LND does not list — abandon; the sweep would too
@@ -3572,6 +3690,35 @@ function lnurlpChitDone(hashHex, ok, why) {
   console.log(`[LNURLP] ${f.name}: chit ${ok ? 'delivered — entry settled' : 'did not deliver — entry burned (' + String(why || 'failed').slice(0, 80) + ')'} hash=${f.entry.hash.slice(0,16)}…`);
 }
 
+// 0.158.0 (the operator, 2026-12-24: "agreed. Go ahead."): A NEW AMOUNT UNDER THE SAME REGISTER STAMP TAKES THE PLACE
+// OF THE FIRST UNPAID REQUEST. Called once the new invoice exists and its record is written, so the payor is never
+// left with neither. THE ORDER IS THE SAFETY: the old entry leaves 'reserved' HERE, in the same step as the check,
+// before LND is asked anything — the watcher starts a delivery only from 'reserved' (lnurlpWatch), so from this line
+// on nothing can be delivered on the old hash, whatever arrives on it. An entry that has already left 'reserved' (a
+// payment arrived on it while the new invoice was being made) is NOT touched: that payment goes its way, as before.
+// LND's own invoice is then cancelled (asked up to four times); a payment that reaches it in between is sent back by
+// that cancel, or by the invoice's own end. Returns true when the old entry was taken back.
+function lnurlpRegisterReplace(name, old, neu) {
+  if (!old || !neu || old === neu || old.status !== 'reserved') return false;
+  old.status = 'burned'; old.burn_reason = 'replaced: a new amount under the same Register stamp'; old.replaced_by = neu.hash; old.replaced_at = Date.now();
+  if (neu.register) neu.register.replaces = old.hash;
+  lnurlpStopWatch(old.hash);
+  lnurlpPersist();
+  const body = { payment_hash: Buffer.from(old.hash, 'hex').toString('base64') };
+  let tries = 0;
+  const ask = () => {
+    tries++;
+    lndPost('/v2/invoices/cancel', body).then(() => {
+      console.log(`[LNURLP] ${name}: the replaced Register invoice is cancelled at LND hash=${old.hash.slice(0, 16)}…`);
+    }).catch((e) => {
+      if (tries < 4) { const t = setTimeout(ask, tries * 3000); if (t && t.unref) t.unref(); }
+      else console.error(`[LNURLP] ${name}: the replaced Register invoice could NOT be cancelled at LND after ${tries} tries (${e.message}) hash=${old.hash} — nothing is delivered on it; LND ends it with its ten minutes`);
+    });
+  };
+  ask();
+  return true;
+}
+
 async function lnurlpCancelOuter(name, entry, why) {
   try {
     await lndPost('/v2/invoices/cancel', { payment_hash: Buffer.from(entry.hash, 'hex').toString('base64') });
@@ -3686,6 +3833,8 @@ setTimeout(lnurlpBootResume, 8000);   // after LND connect settles
 setTimeout(() => { try { zaps.resume(lnurlpRegistry); } catch (e) { console.error(`[ZAP] boot resume failed: ${e.message}`); } }, 15000);   // 0.131.0: receipts not sent before a restart
 setTimeout(() => { try { pushRail.bootResume(); } catch (e) { console.error(`[PUSH-KEY] boot resume failed: ${e.message}`); } }, 9000);   // 0.82.0
 setTimeout(() => { onchainPay.boot().catch((e) => console.error(`[ONCHAIN-PAY] boot failed: ${e.message}`)); }, 9500);   // 0.120.0: the float probe, the records, the watches re-armed
+setTimeout(() => { merge.boot().catch((e) => console.error(`[MERGE] boot failed: ${e.message}`)); }, 9900);   // 0.159.0: the key's one call tried, every open merge looked at again
+setTimeout(() => { whole.boot().catch((e) => console.error(`[WHOLE] boot failed: ${e.message}`)); }, 9800);   // 0.157.0: the key's four calls tried, every open record looked at again
 setTimeout(() => { towerBoot().catch((e) => console.error(`[TOWER] boot failed: ${e.message}`)); }, 12000);   // 0.128.0: the block reads tried, then the watch
 setTimeout(() => { jitFunding.boot().then(() => jitFunding.sweep(true)).catch((e) => console.error(`[JIT-HOLD] boot failed: ${e.message}`)); }, 11000);   // 0.124.0: the key probe, then the records read against LND
 
@@ -7589,6 +7738,18 @@ function settingsReport() {
     row('Lightning pays on-chain', 'take-back window', 'ONCHAIN_PAY_REFUND_BLOCKS', onchainPay.settings().refund_blocks, 'blocks', 'T = the block at the lock + this; the wallet stops releasing 12 blocks before T'),
     row('Lightning pays on-chain', 'daily ceiling', 'ONCHAIN_PAY_DAILY_SATS', onchainPay.settings().daily_sats, 'sats', 'locked in any rolling 24 hours, all wallets; the float\'s balance is the hard stop'),
     row('Lightning pays on-chain', 'open at once', 'ONCHAIN_PAY_MAX_OPEN', onchainPay.settings().max_open, '', 'box-wide; no per-wallet cap (DP)'),
+    row('Pays a code whole', 'offered', 'WHOLE_ENABLED', whole.settings().enabled ? 'true' : 'false', '', 'false stops NEW quotes only — the open ones run to their end'),
+    row('Pays a code whole', 'amount ceiling', 'WHOLE_MAX_SATS', whole.settings().max_sats, 'sats', 'per payment'),
+    row('Pays a code whole', 'open at once', 'WHOLE_MAX_OPEN', whole.settings().max_open, '', 'box-wide; at most ' + whole.settings().max_open_wallet + ' of them for one wallet'),
+    row('Pays a code whole', 'lock asked of the shards', 'WHOLE_LOCK_BLOCKS', whole.settings().lock_blocks, 'blocks', 'the hold invoice\'s final lock time; never under 144'),
+    row('Merges channels', 'offered', 'MERGE_ENABLED', merge.settings().enabled ? 'true' : 'false', '', 'on unless false; false stops NEW merges only — the open ones run to their end'),
+    row('Merges channels', 'into a new channel', 'MERGE_NEW_CHANNEL', merge.settings().new_channel ? 'true' : 'false', '', 'on unless false; false leaves only the way into a channel the wallet already has'),
+    row('Merges channels', 'merge fee', 'MERGE_FEE_SATS', merge.settings().fee_sats, 'sats', 'zero unless set; may be negative; the whole fee never goes under zero'),
+    row('Merges channels', 'a close counted as', 'MERGE_CLOSE_VBYTES', merge.settings().close_vbytes, 'vB', 'times LND\'s 6-block fee rate: this box\'s fixed figure for the close of a channel it opened'),
+    row('Merges channels', 'least delivered', 'MERGE_LEAST_SATS', merge.settings().least_sats, 'sats', ''),
+    row('Merges channels', 'lock asked of the shards', 'MERGE_LOCK_BLOCKS', merge.settings().lock_blocks, 'blocks', 'the hold invoice\'s final lock time; never under 170'),
+    row('Merges channels', 'margin', 'MERGE_MARGIN_BLOCKS', merge.settings().margin_blocks, 'blocks', 'kept between the last block of the payment to the wallet and the block the shards end at; never under 40'),
+    row('Pays a code whole', 'margin', 'WHOLE_MARGIN_BLOCKS', whole.settings().margin_blocks, 'blocks', 'kept between the last block of the payment to the payee and the block the shards end at; never under 40'),
     row('NWC', 'switch', 'NWC_ENABLED', nwc.settings().enabled ? 'on' : 'off', '', 'off by default; on = this provider keeps and relays NWC requests for its wallets (never pays, never reads one) — 0.86.0'),
     row('NWC', 'request ttl ceiling', 'NWC_REQUEST_TTL_CEILING_S', nwc.settings().request_ttl_ceiling_s, 's', 'the longest a waiting request is kept; the wallet\'s own dial governs within it'),
     row('NWC', 'relay', '', nwc.settings().relay || 'n/a', '', 'derived from PUBLIC_HTTPS_URL — the same tunnel, path /nwc'),
@@ -7883,6 +8044,8 @@ async function consoleSnapshot() {
     nwc_instant: nwcInstant.summary(),   // 0.155.0: answering at once — numbers and the reason when it is off; for the Console alone, never on /health
     not_inside: (() => { try { return formCounts.today(); } catch (_) { return null; } })(),   // 0.146.0: today's moved requests that came as web requests
     onchain_pay: (() => { try { return onchainPay.summary(); } catch (_) { return null; } })(),   // 0.120.0: the Float pane — the float, the open payments, the take-backs due, fees and chain costs
+    merge: (() => { try { return merge.summary(); } catch (_) { return null; } })(),   // 0.159.0: the pane of merges — it shows, it does not act
+    whole: (() => { try { return whole.summary(); } catch (_) { return null; } })(),   // 0.157.0: the pane of payments paid whole — it shows, it does not act
     tower: (() => { try { return towerReport(); } catch (_) { return null; } })(),   // 0.128.0
     jit_funding: (() => { try { return jitFunding.snapshot(); } catch (_) { return null; } })(),   // 0.124.0: the held fundings — the records, the counts, the key
     settings: settingsReport(), lnd_policy: lndPolicy,
@@ -8974,6 +9137,8 @@ const handleHttp = async (req, res) => {   // 0.113.1 (F18): the handler is a na
         zaps:            zaps.capability(),   // 0.131.0: NIP-57 · 0.132.0: { enabled, choice: 'wallet' } — whether this provider OFFERS zaps; which addresses take them is each wallet's choice
         lnurl_fetch:     { enabled: true },   // 0.119.3 (S66, item 2): POST /v1/lnurl/fetch — the provider fetches a payee's pay terms or invoice for a phone the payee refused
         onchain_pay:     onchainPay.capability(),   // 0.120.0: Lightning pays on-chain — offered or not, the flat fee, the limits, the take-back window
+        merge:           merge.capability(),   // 0.159.0: several channels made into one — offered or not, into a channel the wallet has, into a new one, the merge fee
+        whole:           whole.capability(),   // 0.157.0: a code that takes no shards is paid whole by this provider — offered or not, the largest amount, the lock asked of the shards
         jit_funding_hold: jitFunding.capability(),   // 0.124.0: wallet trusts LSP — held funding offered (enabled, the key, the wallet's bit)
         nwc:             Object.assign({}, nwc.capability, nwc.summary()),   // 0.86.0: NWC offered here? the relay's address, the counts
         filter_server:   (filterStatus.ok && filterStatus.url) ? { url: filterStatus.url, sp: filterStatus.sp } : null,   // 0.87.0: this box's block-filter server, as the LIJOX record offers it
@@ -9058,6 +9223,15 @@ const handleHttp = async (req, res) => {   // 0.113.1 (F18): the handler is a na
   // wallet's node key (lnurlpAuthCheck over "onchain-pay"); a record answers only the wallet whose key is on it. See onchain-pay.js.
   if (path.startsWith('/v1/onchain-pay/')) {
     if (await onchainPay.handle(req, res, path, method, ip, readBody, jsonResponse)) return;
+  }
+  // 0.157.0 (a code that takes no shards, paid whole): quote and cancel (POST) and status (GET) — every one signed by the
+  // wallet's node key (lnurlpAuthCheck over "whole") or made inside its Lightning connection; a record answers only
+  // the wallet whose key is on it. See whole.js.
+  if (path.startsWith('/v1/merge/')) {   // 0.159.0
+    if (await merge.handle(req, res, path, method, ip, readBody, jsonResponse)) return;
+  }
+  if (path.startsWith('/v1/whole/')) {
+    if (await whole.handle(req, res, path, method, ip, readBody, jsonResponse)) return;
   }
   // 0.124.0 (wallet trusts LSP): the wallet asks what became of a held JIT funding — its own records only, by its node
   // pubkey and the funding outpoint "txid:vout". The engine's audit drops a channel it owns nothing in when the answer
@@ -9203,6 +9377,7 @@ const handleHttp = async (req, res) => {   // 0.113.1 (F18): the handler is a na
       const cur = lnurlpRegisterCurrency(rec);
       let stamp = '-';
       if (cur) { const s = regQuote.make({ name, code: cur.code, milli: cur.milli, decimals: cur.decimals }); stamp = s.stamp; cur.entry.quote.expires = s.exp_s; answer.currencies = [cur.entry]; }
+      if (cur) answer.payerUnitsAllowed = true;   // 0.156.0: this callback takes the payor's own figure (payer_code, payer_units) beside the amount — a note for the shop's Register, never a change to the invoice
       answer.callback = 'https://' + host + '/lnurl/cb/' + name + '/r/' + stamp;
     }
     return jsonResponse(res, answer);
@@ -9321,8 +9496,15 @@ const handleHttp = async (req, res) => {   // 0.113.1 (F18): the handler is a na
     // 0.125.0: "this invoice, these msats, at this rate" — on the entry, with the invoice kept for the same-stamp retry
     if (quote) {
       entry.register = { stamp_id: quote.id, code: quote.code, decimals: quote.decimals, multiplier: quote.multiplier, invoice_msat: amt.toString(), units: registerQuote.unitsFor(amt, quote.milli).toString(), at: Date.now(), exp_s: lnurlpNowS() + registerQuote.STAMPED_INVOICE_LIFE_S };
+      { const _pu = registerQuote.payerUnits(parsed.searchParams.get('payer_code'), parsed.searchParams.get('payer_units'), quote.code); if (_pu) { entry.register.payer_units = _pu; console.log(`[LNURLP] ${name}: the payor's own figure kept beside the record — ${_pu} ${quote.code} smallest unit(s) (the provider's own: ${entry.register.units}); the invoice and its msats are as asked`); } }   // 0.156.0 (the operator, 2026-12-20 and 12-21: the fiat the payor's wallet shows is sent through to the Register; "does not change the sats that are sent, only their fiat reflection") — read by register-quote.js's payerUnits: the stamp's own currency, 1–15 digits, not zero; anything else is left out, never refused
       entry.pr = hodl.payment_request;
       lnurlpPersist();
+    }
+    // 0.158.0: the payor changed the amount under the same stamp — the first unpaid request is taken back now that this
+    // one exists and is on file (register-quote.js decides; lnurlpRegisterReplace holds the order that makes it safe)
+    if (quote && cbD.replace) {
+      if (lnurlpRegisterReplace(name, cbD.replace, entry)) console.log(`[LNURLP] ${name}: a new amount under the same Register stamp — ${amt} msat takes the place of the unpaid ${cbD.replace.register ? cbD.replace.register.invoice_msat : '?'} msat (hash=${cbD.replace.hash.slice(0, 16)}… → ${entry.hash.slice(0, 16)}…)`);
+      else console.log(`[LNURLP] ${name}: a new amount under the same Register stamp, but a payment has arrived on the first invoice meanwhile (it is ${cbD.replace.status}) — the first goes its way; this one stands beside it hash=${entry.hash.slice(0, 16)}…`);
     }
     if (zapReq) { zaps.minted(entry, hodl.payment_request); lnurlpPersist(); console.log(`[ZAP] ${name}: zap request taken — the invoice is tied to it; the receipt follows the settle`); }   // 0.131.0 · 0.132.0: "tied to" (a hash, nothing is encrypted)
     lnurlpWatch(name, entry);
@@ -9928,6 +10110,8 @@ const handleHttp = async (req, res) => {   // 0.113.1 (F18): the handler is a na
       // 0.82.0 (S49): this provider locks and delivers Push Keys — the wallet's Push tab reads the fee terms here
       push_key:              pushRail.capability,
       onchain_pay:           onchainPay.capability(),   // 0.120.0
+      merge:                 merge.capability(),   // 0.159.0
+      whole:                 whole.capability(),   // 0.157.0
       jit_funding_hold:      jitFunding.capability(),   // 0.124.0: wallet trusts LSP — the held open is offered to wallets with feature bit 261
       tower:                 towerCapability(),   // 0.128.0
       // 0.86.0 (S50): NWC — offered here or not (the wallet's Dials → NWC greys when not), the relay's wss address, the ceiling

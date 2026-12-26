@@ -50,6 +50,8 @@ function emptyRow(key) {
     payment_value_msat: 0, chain_moved_open_sats: 0, chain_moved_close_sats: 0, chain_moved_sweep_sats: 0, chain_moved_other_sats: 0,
     // 0.120.0 (S66): Lightning pays on-chain — the provider's fees earned (revenue) and the chain costs it bore (bumps, take-backs)
     onchain_pay_fee_msat: 0, onchain_pay_count: 0, onchain_pay_moved_msat: 0, chain_fee_onchain_pay_sats: 0, onchain_pay_chain_count: 0,
+    merge_fee_msat: 0, merge_count: 0, merge_moved_msat: 0,   // 0.159.0: the fee on a merge of channels (merge.js) — closes and merge fee; its opening fee, where a channel was opened, is among the opening fees
+    whole_fee_msat: 0, whole_count: 0, whole_moved_msat: 0,   // 0.157.0: the fee on a code this provider paid whole (whole.js) — the whole fee; what the route cost is among the payment fees, as for any payment this box makes
     subs_fee_msat: 0, subs_count: 0, subs_moved_msat: 0 };   // 0.134.0: the seller service's fee (LIJOX Subscriptions)
 }
 
@@ -138,6 +140,8 @@ function createPL(deps) {
       if (e.kind === 'open_fee') { row.open_fee_msat += Number(e.msat || 0); row.open_count++; if (Number(e.moved_msat) > 0) { row.open_moved_msat += Number(e.moved_msat); row.open_moved_count++; row.open_moved_fee_msat += Number(e.msat || 0); } }
       else if (e.kind === 'hold_fee') { row.hold_fee_msat += Number(e.msat || 0); row.hold_count++; if (Number(e.moved_msat) > 0) { row.hold_moved_msat += Number(e.moved_msat); row.hold_moved_count++; row.hold_moved_fee_msat += Number(e.msat || 0); } }
       else if (e.kind === 'subs_fee') { row.subs_fee_msat += Number(e.msat || 0); row.subs_count++; row.subs_moved_msat += Number(e.moved_msat || 0); }   // 0.134.0
+      else if (e.kind === 'merge_fee') { row.merge_fee_msat += Number(e.msat || 0); row.merge_count++; row.merge_moved_msat += Number(e.moved_msat || 0); }   // 0.159.0
+      else if (e.kind === 'whole_fee') { row.whole_fee_msat += Number(e.msat || 0); row.whole_count++; row.whole_moved_msat += Number(e.moved_msat || 0); }   // 0.157.0
       else if (e.kind === 'onchain_pay_fee') { row.onchain_pay_fee_msat += Number(e.msat || 0); row.onchain_pay_count++; row.onchain_pay_moved_msat += Number(e.moved_msat || 0); }   // 0.120.0
       else if (e.kind === 'onchain_pay_lock' || e.kind === 'onchain_pay_bump' || e.kind === 'onchain_pay_takeback') { if (e.kind !== 'onchain_pay_lock') { row.chain_fee_onchain_pay_sats += Number(e.chain_fee_sats || 0); row.onchain_pay_chain_count++; } }   // 0.120.0: the lock's own fee is the sender's; bumps and take-backs are the provider's
     }
@@ -229,6 +233,8 @@ function createPL(deps) {
           'routing_out_msat', 'open_moved_msat', 'open_moved_count', 'open_moved_fee_msat', 'hold_moved_msat', 'hold_moved_count', 'hold_moved_fee_msat', 'payment_value_msat', 'chain_moved_open_sats', 'chain_moved_close_sats', 'chain_moved_sweep_sats', 'chain_moved_other_sats',
           // 0.134.0: the Lightning-pays-on-chain fields were recorded each day and never added into a period (the Console's line read 0 since 0.120.0); the seller service's fee joins them
           'onchain_pay_fee_msat', 'onchain_pay_count', 'onchain_pay_moved_msat', 'chain_fee_onchain_pay_sats', 'onchain_pay_chain_count', 'subs_fee_msat', 'subs_count', 'subs_moved_msat']) acc[f] += r[f] || 0;
+        for (const f of ['merge_fee_msat', 'merge_count', 'merge_moved_msat']) acc[f] = (acc[f] || 0) + (r[f] || 0);   // 0.159.0: merges — their fee, their count, what moved
+        for (const f of ['whole_fee_msat', 'whole_count', 'whole_moved_msat']) acc[f] += r[f] || 0;   // 0.157.0: a code paid whole — its fee, its count, what moved
         for (const [c, v] of Object.entries(r.routing_by_chan || {})) { const x = byChan[c] || (byChan[c] = { fee_msat: 0, count: 0 }); x.fee_msat += v.fee_msat; x.count += v.count; }
         if (k === to) break;
       }

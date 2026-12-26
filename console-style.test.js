@@ -18,13 +18,13 @@ check(!/\sstyle=["']/.test(src), '2 console.js writes no style attribute');
 check(!/setAttribute\(\s*['"]style/.test(src), '2 … and sets none from its script');
 // 3 — the grey belongs to the placeholder, not to the pane (a pane that keeps it turns every value grey)
 check(!/<div id="[a-z]+" class="dim">/.test(src), '3 no pane carries the grey class');
-check(count('><div class="dim">' + DOTS + '</div></div>') === 23, '3 … the placeholder is grey by itself, in all 23 panes (' + count('><div class="dim">' + DOTS + '</div></div>') + ')');
+check(count('><div class="dim">' + DOTS + '</div></div>') === 25, '3 … the placeholder is grey by itself, in all 25 panes (' + count('><div class="dim">' + DOTS + '</div></div>') + ')');
 // 4 — the CSP is not loosened to make a style apply
 check(typeof CSP === 'string' && !/unsafe-inline/.test(CSP) && !/unsafe-hashes/.test(CSP) && /style-src 'sha256-[A-Za-z0-9+\/=]+'/.test(CSP), '4 the CSP has no unsafe-inline and no unsafe-hashes; the one stylesheet is named by its hash');
 // 5 — every class the page now uses for a spacing or a size is in the stylesheet
 for (const rule of ['.mt6{margin-top:6px}', '.mt8{margin-top:8px}', '.mt10{margin-top:10px}', '.mb6{margin-bottom:6px}', '.mb8{margin-bottom:8px}', '.ml8{margin-left:8px}', '.mono.f11{font-size:11px}', '.gap{margin:6px 0}'])
   check(count(rule) === 1, '5 the stylesheet has ' + rule);
-for (const [cls, uses] of [['dim mb6', 3], ['dim gap', 3], ['mono f11', 1], ['mt10', 1], ['fa ml8', 1], ['mt8', 1], ['dim mt6', 2], ['dim mb8', 1], ['warn mt6', 1]])
+for (const [cls, uses] of [['dim mb6', 3], ['dim gap', 3], ['mono f11', 1], ['mt10', 1], ['fa ml8', 1], ['mt8', 3], ['dim mt6', 2], ['dim mb8', 1], ['warn mt6', 1]])
   check(count('class="' + cls + '"') === uses, '5 class="' + cls + '" is used ' + uses + ' time' + (uses === 1 ? '' : 's') + ' (' + count('class="' + cls + '"') + ')');
 check(count('<div class="gap">') === 1, '5 <div class="gap"> is used once');
 
