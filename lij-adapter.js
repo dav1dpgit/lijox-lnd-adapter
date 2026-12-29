@@ -415,6 +415,8 @@ const url    = require('url');
 const os     = require('os');
 const crypto = require('crypto');  // v0.16: for jit_channel_scid generation
 const { WebSocketServer } = require('ws');
+const WsClient = require('ws');   // 0.163.0: the client, for the check of another provider's Lightning address (uptime-watch.js)
+const uptimeWatchLib = require('./uptime-watch');   // 0.163.0: providers check each other
 
 // v0.5: cooperative chain bridge subsystem
 // v0.6: gRPC client for streaming + custom message send
@@ -7280,6 +7282,25 @@ function httpsPost(endpoint, body) {
 // v5 field in place (the tower's four as '0', '0', '0', '' without a tower) + min + max. Without the block: as before.
 // 0.144.0 (lij-worker 0.24.0, S72 — F4): a record that carries an `rpc` list is signed as 'lijox-register:v7:' + every
 // v6 field in place (the chan_confs block's two as '0', '0' without the block) + the list's words joined by ','.
+// 0.161.0 (S78, the operator 2026-12-28 "Agreed on all suggestions" — all four new facts in one new signed form of the
+// record): THIS PROVIDER'S TERMS, as its registry record states them (lijox-register:v8). The same numbers this box
+// charges and enforces, read from where they are enforced: the percent part of the fee to open a channel
+// (channelOpenFeeMsat), the fee ladder for a wallet's 1st, 2nd, 3rd … channel inside the window (jitLadderStepSats),
+// the window, the days of silence before a channel is closed (0 while the lease is off or only a dry run — this box
+// then closes nothing), the smallest channel. Whole
+// numbers in the registry's ranges (lij-worker 0.30.0, cleanTerms). The floor of the opening fee stays where it was,
+// in channel_open_fee_sats.
+function registryTerms() {
+  const whole = (v) => { const x = Math.round(Number(v)); return Number.isFinite(x) && x > 0 ? x : 0; };
+  const lease = (CONFIG.lease && CONFIG.lease.enabled && !CONFIG.lease.dry_run && Number(CONFIG.lease.days) > 0) ? Math.max(1, whole(CONFIG.lease.days)) : 0;   // a lease that is off, or only a dry run, closes nothing: 0
+  return {
+    open_fee_ppm: Math.min(1000000, whole(CONFIG.lsps2.open_fee_ppm)),
+    open_fee_ladder_sats: JIT_FEE_LADDER.slice(0, 50).map(whole),
+    open_fee_window_days: Math.min(3650, Math.max(1, whole(JIT_WINDOW_MS / 86400000))),
+    lease_days: Math.min(36500, lease),
+    min_channel_size_sats: whole(CONFIG.channel.min_sats),
+  };
+}
 function canonicalRegisterMsg(f) {
   const s = (v) => (v === null || v === undefined) ? '' : String(v);
   const n = (v) => String(Number(v) || 0);
@@ -7289,6 +7310,21 @@ function canonicalRegisterMsg(f) {
     n(f.fee_ppm), n(f.fee_base_sats), n(f.channel_open_fee_sats),
     n(f.max_channel_size_sats), (f.supports_jit ? '1' : '0'),
   ];
+  if (f.terms) {
+    // 0.30.0: v8 — a record that states this provider's terms (`terms`): the percent part of its fee to open a channel
+    // (parts per million), the fee for a wallet's 1st, 2nd, 3rd … channel inside a window (sats; the last step
+    // repeats), that window in days, after how many days of silence it closes a channel (0 = it does not), and the
+    // smallest channel it opens (sats). Every v7 field in place (the rpc words joined by ',', '' where the record has
+    // none), then the block's five.
+    const t = f.tatara || {};
+    const tf = TATARA_FIELDS.map(([k, kind]) => kind === 'list' ? (t[k] || []).map((x) => n(x)).join(',')
+      : kind === 'bool' ? (t[k] ? '1' : '0') : kind === 'int' ? n(t[k]) : s(t[k]));
+    const rf = (f.routes || []).map((r) => [s(r.reach), s(r.endpoint), s(r.wss_url), s(r.filter_url)].join('|')).join(';');
+    const w = f.tower || {};
+    const c = f.chan_confs || {};
+    const m = f.terms;
+    return 'lijox-register:v8:' + fields.concat([s(f.filter_url), (f.filter_sp ? '1' : '0')], tf, [rf], [(w.offered ? '1' : '0'), n(w.quota_bytes), n(w.keep_days_silent), s(w.form)], [n(c.min), n(c.max)], [(f.rpc || []).map((x) => s(x)).join(',')], [n(m.open_fee_ppm), (m.open_fee_ladder_sats || []).map((x) => n(x)).join(','), n(m.open_fee_window_days), n(m.lease_days), n(m.min_channel_size_sats)]).map(encodeURIComponent).join(':');
+  }
   if (f.rpc && f.rpc.length) {
     // 0.24.0: v7 — a record that says which request forms this provider takes inside the Lightning connection (`rpc`,
     // today the one word 'lsps0'). Every v6 field in place (the chan_confs block's two as '0', '0' where the record
@@ -7583,6 +7619,8 @@ async function registerWithRegistry() {
     // 0.150.0 (S76, BOLT 12 Step 2a): 'offers' beside them while the operator has the offers helper on and it answers —
     // a wallet on this provider can then be paid by an offer while it is closed. The same one field of lijox-register:v7.
     if (body.rpc && await offersLink.running().catch(() => false)) body.rpc.push('offers');
+    // 0.161.0: this provider's terms, signed (lijox-register:v8) — what a wallet shows of a provider before it is chosen
+    body.terms = registryTerms();
     const signWith = async (canonical) => {
       const signed = await lndPost('/v1/signmessage', {
         msg: Buffer.from(canonical, 'utf8').toString('base64'),
@@ -7600,9 +7638,17 @@ async function registerWithRegistry() {
     // (its canonical is v3): that one gets the first door alone, signed once more for it.
     body.signature = await signWith(canonicalRegisterMsg(body));
     let v3 = null, v4 = null, v5 = null, v6 = null;
+    let v7 = null;   // 0.161.0: the record without its terms, for a registry that does not know them
     const errors = [];
     for (const reg of CONFIG.registries) {
       let result = await httpsPost(`${reg}/lsps/register`, body).catch((e) => ({ ok: false, error: e.message }));
+      const terms0 = body.terms;
+      if (result && !result.ok && body.terms && /signature does not verify/i.test(String(result.error || ''))) {   // 0.161.0: a registry older than lij-worker 0.30.0 does not know the terms block
+        console.log('[Registry] ' + reg + ' does not know the terms block (its answer: ' + result.error + ') — registering without it (v7)');
+        delete body.terms;   // every older form below is made from the record without them; they are put back after this registry
+        if (!v7) { v7 = Object.assign({}, body); delete v7.signature; v7.signature = await signWith(canonicalRegisterMsg(v7)); }
+        result = await httpsPost(`${reg}/lsps/register`, v7).catch((e) => ({ ok: false, error: e.message }));
+      }
       if (result && !result.ok && body.rpc && /signature does not verify/i.test(String(result.error || ''))) {   // 0.144.0: a registry older than lij-worker 0.24.0 does not know the rpc list
         console.log('[Registry] ' + reg + ' does not know the rpc list (its answer: ' + result.error + ') — registering without it (v6)');
         if (!v6) { v6 = Object.assign({}, body); delete v6.rpc; delete v6.signature; v6.signature = await signWith(canonicalRegisterMsg(v6)); }
@@ -7623,6 +7669,7 @@ async function registerWithRegistry() {
         if (!v3) { v3 = Object.assign({}, body); delete v3.rpc; delete v3.routes; delete v3.chan_confs; delete v3.tower; delete v3.signature; v3.signature = await signWith(canonicalRegisterMsg(v3)); }
         result = await httpsPost(`${reg}/lsps/register`, v3).catch((e) => ({ ok: false, error: e.message }));
       }
+      if (terms0) body.terms = terms0;   // 0.161.0: the next registry is offered the whole record again
       console.log('[Registry] Registered at ' + reg + ':', result);
       const door = registryStatus.doors[reg] || (registryStatus.doors[reg] = { last_ok: 0, last_error: '' });
       if (result && result.ok) { door.last_ok = Date.now(); door.last_error = ''; }
@@ -7636,6 +7683,32 @@ async function registerWithRegistry() {
     registryStatus.last_error = e.message;
   }
   registryStatus.next_ms = Date.now() + registryStatus.every_h * 3600 * 1000;
+}
+
+// ── 0.163.0: PROVIDERS CHECK EACH OTHER (uptime-watch.js; the wallet repo's docs/design/uptime/
+// providers-check-each-other-r1.md). Every 10 minutes this box asks every OTHER provider on its registry's list whether
+// its web address and its Lightning address answer, keeps a count per provider per day for 30 days
+// (DATA_DIR/uptime-watch.json), and hands the counts out signed with this node's key at GET /v1/uptime-report. A
+// registry says of each provider what the OTHERS saw. UPTIME_WATCH=0 turns the checks off. Nothing here touches a
+// channel, a payment or a wallet.
+const UPTIME_WATCH_PATH = require('path').join(DATA_DIR, 'uptime-watch.json');
+const UPTIME_WATCH_ON = !/^(0|off|false|no)$/i.test(String(process.env.UPTIME_WATCH || '').trim());
+const uptimeNet = uptimeWatchLib.netChecks({ https, WsClient });   // the three requests a run makes: a registry's list, a web address, a Lightning address
+const uptimeWatch = uptimeWatchLib.createWatch({
+  on: UPTIME_WATCH_ON,
+  ownKey: () => LOCAL_PUBKEY || CONFIG.node.pubkey || '',
+  ownHosts: () => [CONFIG.public.https_url, CONFIG.public.wss_url, CONFIG.public.filter_url, CONFIG.node.host].concat(...(CONFIG.public.routes_extra || []).map((x) => [x.https_url, x.wss_url, x.filter_url])).filter(Boolean),
+  registries: () => (CONFIG.registries || []).slice(),
+  getList: uptimeNet.getList, checkWeb: uptimeNet.checkWeb, checkLn: uptimeNet.checkLn,
+  resolve: async (host) => (await require('dns').promises.lookup(host, { all: true })).map((a) => a.address),
+  sign: async (text) => { const r = await lndPost('/v1/signmessage', { msg: Buffer.from(text, 'utf8').toString('base64') }); return String((r && r.signature) || ''); },
+  load: () => { try { return require('fs').readFileSync(UPTIME_WATCH_PATH, 'utf8'); } catch (_) { return null; } },
+  save: (text) => { const fs0 = require('fs'), tmp = UPTIME_WATCH_PATH + '.tmp'; fs0.writeFileSync(tmp, text); fs0.renameSync(tmp, UPTIME_WATCH_PATH); },
+  log: (line) => console.log(line),
+});
+function uptimeRunNow() {
+  return uptimeWatch.run().then((r) => { console.log('[Uptime] ' + (r.counted ? ('asked ' + r.asked + ', answered ' + r.answered + ' — ' + r.witness + ' answered from elsewhere') : ('not counted' + (r.asked ? ' (asked ' + r.asked + ', answered ' + r.answered + ')' : '') + ': ' + r.why))); return r; })
+    .catch((e) => { console.log('[Uptime] the run failed: ' + String((e && e.message) || e)); return null; });
 }
 
 // ── 0.73.0: console notes — per instance, DATA_DIR/console-notes.json, never in git.
@@ -9050,6 +9123,13 @@ const handleHttp = async (req, res) => {   // 0.113.1 (F18): the handler is a na
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache, must-revalidate', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
       'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' https: wss:; worker-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'" });
     res.end(RECOVER_PAGE); return;
+  }
+
+  // 0.163.0: PROVIDERS CHECK EACH OTHER — what this provider saw of the others, signed with this node's key
+  // (uptime-watch.js). Open to anyone, served from memory: a request costs LND nothing.
+  if (path === '/v1/uptime-report' && method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    return res.end(JSON.stringify(uptimeWatch.answer()));
   }
 
   // Health check — no auth required
@@ -10874,6 +10954,10 @@ async function main() {
   // which side of any channel is "us".
   LOCAL_PUBKEY = info.identity_pubkey;
   console.log(`[Startup] LND connected: ${info.alias} (${info.num_active_channels} active channels, pubkey ${LOCAL_PUBKEY.slice(0,16)}...)`);
+  // 0.162.0: the confirmations for a channel a wallet funds, stated again now that LND has said its version — where
+  // LND's own rule applies, its smallest count is 1 from LND 0.21.0 and 3 before it, and the count rises with the
+  // channel's size; stated for the channel sizes this box lists. CHAN_CONFS and bitcoin.defaultchanconfs still come first.
+  Object.assign(chanConfs, chanConfsLib.chanConfs(process.env, { version: info.version, minSats: CONFIG.channel.min_sats, maxSats: CONFIG.channel.max_sats }));
   console.log(`[Startup] Channel limits: ${CONFIG.channel.min_sats}–${CONFIG.channel.max_sats} sats`);
   // v0.56.1: the startup line tells the TRUTH — v0.56.0 changed the open-site
   // resolver to O5 floor-or-percent but left this line printing the retired
@@ -11071,6 +11155,13 @@ async function main() {
   if (CONFIG.registry && registryStatus.every_h > 0) {
     registryTimer = setInterval(() => { registerWithRegistry().catch(() => {}); stampLoop('registry', registryStatus.every_h * 3600 * 1000); }, registryStatus.every_h * 3600 * 1000);
   }
+  // 0.163.0: providers check each other — the first run 2 minutes after the start, then every 10 minutes
+  if (UPTIME_WATCH_ON && (CONFIG.registries || []).length) {
+    const _upFirstS = Math.max(1, Number(process.env.UPTIME_WATCH_FIRST_S) || 120);   // the wait before the first run (the build's own test shortens it)
+    const _up0 = setTimeout(() => { uptimeRunNow(); }, _upFirstS * 1000); if (_up0 && typeof _up0.unref === 'function') _up0.unref();
+    const _upT = setInterval(() => { stampLoop('uptime', uptimeWatchLib.EVERY_S * 1000); uptimeRunNow(); }, uptimeWatchLib.EVERY_S * 1000); if (_upT && typeof _upT.unref === 'function') _upT.unref();
+    console.log('[Uptime] providers check each other: on — every 10 minutes, the first run ' + _upFirstS + ' s from now; the signed report at /v1/uptime-report (UPTIME_WATCH=0 turns it off)');
+  } else console.log('[Uptime] providers check each other: ' + (UPTIME_WATCH_ON ? 'no registry configured — nobody to ask' : 'switched off (UPTIME_WATCH=0)'));
   if (CONFIG.registry) offersLink.follow(() => registerWithRegistry());   // 0.150.1: the registry's word 'offers' follows the offers helper within a minute — nothing runs unless OFFERS_ON=1
   if (offersLink.on()) { const _oht = setInterval(() => { offerHold.tick().catch(() => {}); }, 30000); if (_oht && typeof _oht.unref === 'function') _oht.unref(); }   // 0.152.0: a hold that has run out is sent back; a listing no payment came for is dropped (runs for a list left from before a switch-off too)
   if (offersLink.on()) { const _ojt = setInterval(() => { try { offersLink.jitSweep(); } catch (_) {} }, 60000); if (_ojt && typeof _ojt.unref === 'function') _ojt.unref(); }   // 0.151.0: a new-channel promise made for a code that no payment came for is taken out a little after its invoice has run out

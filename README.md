@@ -1,6 +1,6 @@
 # LIJOX Adapter
 
-**Status: 0.160.0 (2026-12-26). Runs live on the author's two LND nodes and, since 2026-11-19, on an independent operator's Start9 node. No third-party audit.** Every release is an annotated git tag with each file's sha256 in `RELEASES.md`; the author's two nodes deploy a tag's files and compare their hashes to that table. `KNOWN-FINDINGS.md` records defects found in the field, with dates. `MACAROON.md` is the least-privilege LND macaroon recipe the adapter needs. This repository starts from a clean first commit; the private development history is not published.
+**Status: 0.163.0 (2026-12-29). Runs live on the author's two LND nodes and, since 2026-11-19, on an independent operator's Start9 node. No third-party audit.** Every release is an annotated git tag with each file's sha256 in `RELEASES.md`; the author's two nodes deploy a tag's files and compare their hashes to that table. `KNOWN-FINDINGS.md` records defects found in the field, with dates. `MACAROON.md` is the least-privilege LND macaroon recipe the adapter needs. This repository starts from a clean first commit; the private development history is not published.
 
 The standard the adapter implements is at [dav1dpgit/LIJOX](https://github.com/dav1dpgit/LIJOX); the wallet at [dav1dpgit/lightninginajar](https://github.com/dav1dpgit/lightninginajar).
 
@@ -64,7 +64,7 @@ WHAT YOU NEED BEFORE STARTING
 1. GET THE CODE — pinned to a release, verified
        git clone https://github.com/dav1dpgit/lijox-lnd-adapter && cd lijox-lnd-adapter
        git fetch --tags
-       git checkout v0.160.0         # the newest tag — the last row of RELEASES.md
+       git checkout v0.163.0         # the newest tag — the last row of RELEASES.md
    Verify integrity against that row (since 0.57.0 every row lists
    each file's own sha256; a file the row calls unchanged keeps the
    hash of the last row that named it):
@@ -537,6 +537,50 @@ keeps nothing and says so on `/health` (`tower.offered: false`). 5 MB a wallet k
 for 400 days is dropped (`TOWER_KEEP_DAYS`). What it does not do: it answers the main output of an old state, not its
 HTLC outputs. See `tower.js`, `tower-watch.js` and KNOWN-FINDINGS 0.128.0.
 
+**Providers check each other (0.163.0).** Uptime is measured by the providers, each from its own place. Every 10
+minutes this box reads the provider list from its registry and asks every OTHER listed provider two things: does its
+web address answer `GET /health` with 200, and does its Lightning address take a WebSocket. A check counts as answered
+only when both did. The box keeps, per provider and per UTC day, how often it asked and how often it was answered, for
+30 days, in one file in its data folder (`uptime-watch.json`), and hands the counts out at `GET /v1/uptime-report`,
+signed with this node's key (LND's signmessage over `lijox-uptime:v1:<this node>:<time>:<fingerprint of the counts>`).
+A registry collects the reports and says of each provider what the OTHER providers saw; a provider's word about
+itself is never used. **A run counts only when this box reached something that is certainly not itself** — a registry
+or a provider that answered from an address which is none of this box's own (its public names are resolved and
+compared). Otherwise the whole run is dropped, so a box whose own line is down does not mark the others as down, even
+where a registry on the same box or a second node behind the same router still answers. An address inside a private
+network is never asked. What it costs another provider: one small web request and one WebSocket opened and closed,
+every 10 minutes, from each provider that measures. On by default; `UPTIME_WATCH=0` turns the checks off (the report
+then says `off`). The journal says each run in one line: `[Uptime] asked 2, answered 2 — … answered from elsewhere`,
+or `[Uptime] not counted …` with the reason. A registry or provider on this machine or inside its private network
+is never taken as that proof. It needs no key change (it signs as the registration already does) and
+touches no channel, payment or wallet. Limits, said plainly: two providers on one internet line both drop their runs
+while that line is down, so only a provider elsewhere records that outage; a provider can misstate what it saw of
+others — every report is signed and public, so who said what can be read.
+
+**LND's own rule for a channel a wallet funds, by LND's version (0.162.0).** Where neither `CHAN_CONFS` nor
+`bitcoin.defaultchanconfs` is set, the box states LND's own rule on its registry record (`chan_confs`). That rule
+changed in LND 0.21.0: its smallest count is 1 from 0.21.0 and 3 before it. In both the count rises with the channel's
+size to 6 (6 × the size ÷ 16,777,215 sats, the whole part). 0.135.0 to 0.161.0 stated "3 to 6" whatever the LND, so a
+box on LND 0.21 stated 3 to 6 where its LND asked for 1. The adapter now reads LND's version when it starts and states
+the rule for the channel sizes the box lists (`MIN_CHANNEL_SATS` to `MAX_CHANNEL_SATS`): on LND 0.21 a box whose
+largest channel is under 5,592,405 sats states 1; the same box on LND 0.20 states 3. A wallet that funds a larger
+channel than the box lists can be asked for more, up to 6. An operator who wants one number for every size sets
+`bitcoin.defaultchanconfs` in lnd.conf (LND then asks for exactly that) or states a number or a range in `CHAN_CONFS`;
+both still come first. A version that cannot be read gives a range that holds under either rule, and the boot line
+`[ChanConfs] …` says so. There is no new setting, and the form of the record is unchanged. The statement is made when
+the adapter starts: after an LND upgrade, restart the adapter.
+
+**This provider's terms on the registry record (0.161.0).** The record a box registers now states its terms, so a
+wallet can show them before a provider is chosen: `terms: { open_fee_ppm, open_fee_ladder_sats, open_fee_window_days,
+lease_days, min_channel_size_sats }` — the percent part of the fee to open a channel (parts per million), the fee for a
+wallet's 1st, 2nd, 3rd … channel inside the window (the last step repeats), that window in days, the days of silence
+after which a channel is closed (0 while the lease is off or only a dry run), and the smallest channel. They are the numbers the box
+charges and enforces, read from the same settings (`CHANNEL_OPEN_FEE_PPM`, `JIT_FEE_LADDER_SATS`,
+`LSPS2_JIT_WINDOW_DAYS`, `LEASE_DAYS` with `LEASE_ENABLE` and `LEASE_DRY_RUN`, `MIN_CHANNEL_SATS`); there is no new setting. The floor of the
+opening fee stays in `channel_open_fee_sats`. The block is signed with the rest of the record as `lijox-register:v8`
+(lij-worker 0.30.0; a registry that does not know the block gets the record without it, signed as v7, and the next
+registry is offered the whole record again).
+
 **The tower on the registry record, and the joining drill (0.129.0).** A box with the tower turned on says so on its
 registry record: `tower: { offered, quota_bytes, keep_days_silent, form }`, signed with the rest of the record as
 `lijox-register:v5` (lij-worker 0.21.0; a registry that does not know the block gets the record without it).
@@ -731,7 +775,7 @@ coins, LND tells the wallet's node how many confirmations it asks for before the
 that number out over its API, so the adapter states it on the registry record (`chan_confs: {min, max}`, signed with
 the rest as `lijox-register:v6`) for a wallet to show before anyone opens a channel. It takes the first of these that
 holds: `CHAN_CONFS` in `.env` (one number, `3`, or a range, `3-6`); `bitcoin.defaultchanconfs` in the lnd.conf that
-`TATARA_LND_CONF` names; LND's own rule (3 for a small channel, rising with its size to 6). The boot line
+`TATARA_LND_CONF` names; LND's own rule (by LND's version and the box's channel sizes since 0.162.0). The boot line
 `[ChanConfs] …` says which one it took. A wallet checks the statement at every channel it funds against the number LND
 really asked for and shows any difference, so a wrong statement is seen. A registry that does not know the block gets
 the record without it. This is not the number for a channel the provider opens to a wallet.

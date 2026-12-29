@@ -1728,3 +1728,61 @@ pendingchannels` output (`pending_open_channels[].channel.remote_node_pub` and `
 RUN SINCE (the operator's report, 2026-12-26, with 0.160.0 on two providers): a merge carried through on a phone
 against a real LND. Not known from the report: which way it took (into a channel the wallet had, or a new one).
 NOT RUN: three channels; a wallet closed in the middle of a merge.
+
+**0.161.0.** This provider's terms on its registry record. (The operator, 2026-12-28, on the design of the provider
+cards: all four new facts in one new signed form of the record.) FOUND in the design: a wallet could not show, before a
+provider is chosen, the percent part of its fee to open a channel (the record stated the floor only), what a later
+channel costs, after how many days of silence it closes a channel, or its smallest channel. NOW: the record carries
+`terms` with those five numbers, read from the settings that are enforced (a lease that is off or only a dry run is
+stated as 0: such a box closes nothing), signed as `lijox-register:v8` (every v7
+field in place, then the five). A registry that does not know the block answers "signature does not verify"; it is
+given the record without the block, signed as v7, and the block is put back before the next registry is asked. Every
+older step down is made from the record without the block. NOT CHANGED: any fee, any limit, any setting, the lease,
+what is charged for a channel; every other field of the record.
+NOT SEEN: against a real LND or a real registry. RUN: terms-record.test.js (the terms from stand-in settings; the
+signed text against two records and their texts as the registry writes them; the posting loop against stand-in
+registries of four ages).
+
+**0.162.0.** The confirmations for a channel a wallet funds: LND's own rule, by LND's version. (The operator,
+2026-12-28: "Channel required confirmations is wrong (3 to 6 … when it only takes 1".) FOUND, read in LND's source tag
+by tag: through v0.20.1-beta the rule's smallest count is 3 (`server.go`, `NumRequiredConfs`, `minConf`); from
+v0.21.0-beta it is 1 (`lnwallet/confscale.go`, `minRequiredConfs`). In both the count is 6 × the channel's size ÷
+16,777,215 sats, the whole part, from the smallest count to 6. `chanconfs.js` had "3 to 6" written in for every LND
+(0.135.0), so a box on LND 0.21 with no `bitcoin.defaultchanconfs` and no `CHAN_CONFS` stated 3 to 6 on its registry
+record while its LND asked for 1, and a wallet's own check showed that difference on every channel it funded. NOW: the
+adapter hands `chanconfs.js` LND's version (from the `getinfo` it already makes when it starts) and the box's channel
+sizes (`MIN_CHANNEL_SATS`, `MAX_CHANNEL_SATS`); where LND's own rule applies, the statement is that version's rule for
+those sizes. A version that cannot be read gives 1 to the older rule's count for the largest size, and the boot line
+says why. NOT CHANGED: `CHAN_CONFS` and `bitcoin.defaultchanconfs` still come first; the form of the record
+(`chan_confs: {min, max}`, signed as before); what LND asks for — the adapter states it and does not set it; any
+setting. LIMITS, said plainly: the statement covers the sizes the box lists — a wallet that funds a larger channel can
+be asked for more (LND decides, up to 6); the statement is made when the adapter starts, so after an LND upgrade the
+adapter is restarted; LND adds an amount pushed to it to the size, and a wallet that funds a channel here pushes none.
+NOT SEEN: against a real LND (the rule was read in its source, not run). RUN: chanconfs.test.js (c5–c8: the smallest
+count by version; each step of the count at the sat where it changes, against whole division in millisats; the
+statement for a spread of versions and sizes; every input gives a range from 1 to 6).
+
+**0.163.0.** Providers check each other. (The operator, 2026-12-28, on uptime measured in one place: "Let's find a
+better way to measure and keep the uptime data."; 2026-12-29: "I like that Providers check each other.") FOUND: uptime
+on the provider list was measured by one registry home alone; a registry on a provider's own box measured nothing, and
+a wallet that read the list there showed no figures. NOW: `uptime-watch.js` (NEW). Every 10 minutes the adapter asks
+every other provider on its registry's list whether its web address answers `GET /health` with 200 and whether its
+Lightning address takes a WebSocket, keeps a count per provider per UTC day for 30 days (`uptime-watch.json` in the
+data folder, written once per counted run), and serves the counts signed with the node's key at `GET
+/v1/uptime-report`. THE RULE THAT MATTERS: a run counts only when something that is certainly not this box answered
+in it — a registry or a provider whose name resolves to none of this box's own addresses. A registry on the same box,
+or a node behind the same router, can go on answering while the line to the outside is dead; counting such a run
+would mark every provider elsewhere as down for this box's own outage. NOT CHANGED: registration, every other route,
+every payment path, the keys (signmessage is used as the registration uses it). LIMITS: two providers on one line see
+that line's outage as their own and drop their runs — only a provider elsewhere records it; a run in which the only
+provider elsewhere is itself down, and no registry elsewhere answers, is dropped too (down and cut off cannot be told
+apart without a second witness); a provider can misstate what it saw — round 1 has no rule against that beyond the
+signature. NOT SEEN: on a box. RUN on the build machine: the three requests against a web server and a WebSocket
+server under a test certificate (uptime-net.test.js, n1–n3); the adapter's own lines, read out of lij-adapter.js, with
+stand-ins for the network, the resolver and LND and a real file (uptime-wiring.test.js, w1–w7); the rules
+(uptime-watch.test.js, c1–c15); and the booted adapter, which read the list from a stand-in registry on the same
+machine, asked the two providers on it, and DROPPED the run — as it must, with nothing but its own machine answering.
+ADDED AFTER THE RELEASE (2026-12-29, notes only): SEEN in the field the same day, read from the outside — two providers
+on 0.163.0 each counted their first run and served a signed report naming the other two providers; a registry on
+0.31.0 took both reports (the signatures verified against the two records' keys) and its list gave each provider what
+the others saw. NOT SEEN: a dropped run in the field (a box whose own line is down); the journals.
