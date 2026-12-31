@@ -1,7 +1,7 @@
-# LIJOX adapter — the Docker image (ops/docker, adapter 0.110.0).
+# LIJOX adapter — the Docker image (ops/docker, adapter 0.163.0).
 #
 # Build from the repository root, never from this folder:
-#     docker build -f ops/docker/Dockerfile -t lijox-adapter:v0.110.0 .
+#     docker build -f ops/docker/Dockerfile -t lijox-adapter:v0.163.0 .
 # (ops/docker/README.md has the full build / run / update steps.)
 #
 # What the image holds: Node.js 22 (the engine the adapter is developed on; README: "Node.js 20 or newer"),
@@ -10,7 +10,7 @@
 # no console secrets, no .env: the operator's settings and state come in at run time through /data.
 #
 # The adapter reads its .env from the folder it is STARTED in (dotenv's config(): path.resolve(process.cwd(),
-# '.env'), lij-adapter.js line 402). WORKDIR is /data, so /data/.env is the file it reads, and LIJ_DATA_DIR=/data
+# '.env') — lij-adapter.js, `require('dotenv').config()`). WORKDIR is /data, so /data/.env is the file it reads, and LIJ_DATA_DIR=/data
 # puts every state file beside it. Nothing is written under /app at run time.
 #
 # Dependencies: package-lock.json is pinned at package version 0.53.0 by convention (the lock is NOT bumped per
@@ -36,24 +36,51 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
  && npm cache clean --force
 
-# 2. the adapter's runtime files — the exact set `require` reaches from lij-adapter.js (checked against the
-#    file list on 2026-10-19; a new module in a later release is added here or the image fails at start)
+# 2. the adapter's runtime files — the exact set `require` reaches from lij-adapter.js. docker-kit.test.js holds
+#    this list to the code: it fails when the adapter needs a file this list does not have, and it is run with every
+#    other test at each release. (2026-12-31: the list had stood at 0.110.0's 27 files while the adapter grew to 59;
+#    an image built from any tag from v0.119.3 (at the latest) to v0.163.0 stops at start with "Cannot find module".)
 COPY lij-adapter.js \
+     btc-tx.js \
+     chanconfs.js \
      console.js \
      cooperative-chain-bridge.js \
      cooperative-chain-msg.js \
      copies.js \
+     core-rpc.js \
      delegate.js \
+     deliver-parts.js \
+     form-counts.js \
+     jit-funding.js \
      jit-guard.js \
      kits.js \
+     lease-new-start.js \
      lij-sm.js \
+     lijox-rpc.js \
+     lijox-web-form.js \
      lnd-grpc.js \
+     lnd-margins.js \
+     lnurl-fetch.js \
+     merge.js \
      nip04.js \
+     nip44.js \
+     nwc-instant.js \
      nwc.js \
+     offer-hold.js \
+     offers-link.js \
+     onchain-pay.js \
+     onion-peers.js \
+     peer-storage.js \
      pl.js \
      push.js \
+     receive-words.js \
+     register-quote.js \
      registry.js \
      schnorr.js \
+     sent-watch.js \
+     state-kit-status.js \
+     state-marks.js \
+     subs.js \
      tatara-channels.js \
      tatara-forward.js \
      tatara-host.js \
@@ -63,8 +90,15 @@ COPY lij-adapter.js \
      tatara-ring.js \
      tatara-ringstore.js \
      tatara.js \
+     tower-admit.js \
+     tower-drill.js \
+     tower-watch.js \
+     tower.js \
+     uptime-watch.js \
      wallet-limits.js \
+     whole.js \
      ws-tunnel.js \
+     zap.js \
      ./
 COPY lightning.proto \
      lightning-openchannel.proto \

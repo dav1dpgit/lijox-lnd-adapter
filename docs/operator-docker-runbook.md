@@ -1,20 +1,30 @@
 # Running a LIJOX provider in Docker — the operator runbook
 
-Written 2026-10-19 for adapter 0.109.1 and the first independent provider: a tester in South Africa whose node
-is a Start9 running LND. It is also the general path for any Linux box that runs LND and Docker — an Umbrel, a
-RaspiBlitz, a plain Ubuntu node. Every command is in its own box, labelled with the machine it runs on. Nothing
-here overwrites a file on your box: a dated `.bak` copy comes first, lines are appended, and you see the change.
+Guide of 2026-12-31 · LIJOX Adapter 0.163.0 · LND (Terminus) 0.21.8, third build
 
-The kit it uses is `ops/docker/` (Dockerfile, docker-compose.yml, env.example). The relay kit for the direct
-door is `ops/relay/`. The older systemd guide (`docs/adapter-standalone-setup.md`) is still right for a box
-without Docker.
+For a Linux box that runs LND and Docker: a plain Ubuntu node, an Umbrel, a RaspiBlitz. Every command is in its own
+box, labelled with the machine it runs on. Nothing here overwrites a file on your box: a dated `.bak` copy comes
+first, lines are appended, and you see the change.
 
-**Honesty notes, up front.**
-- This runbook was written in a sandbox with no Docker daemon. The Dockerfile and compose file were checked as far
-  as that allows (see `ops/docker/README.md`); the image has not been built or run anywhere yet. Your build is the
-  first. Section 5 says what a good first start looks like and what to send back if it is not.
-- §2 is the honest answer on Start9: today the kit does not run on a StartOS box as it stands. Read §2 before
-  anything else if your node is a Start9.
+The kit it uses is `ops/docker/` (Dockerfile, docker-compose.yml, env.example). The relay kit for the direct way in
+is `ops/relay/`. The other guides: a box without Docker, `docs/adapter-standalone-setup.md`; an Umbrel with the
+adapter beside the Lightning app and no Docker of your own, `docs/umbrel-operator-guide.md`; a Start9, the StartOS
+package (§2).
+
+**What has been run, and what has not.**
+- **Run (2026-12-31):** the files the image holds were put into an empty folder, the packages installed the way the
+  Dockerfile installs them, and the adapter started from there: every file it needs is found, and it stops where it
+  should on a box without LND, at its first check (LND's certificate). Docker Compose reads the compose file without a complaint.
+  `docker-kit.test.js` holds the image's file list to the adapter's code and is run at each release.
+- **Not yet run by the author:** a `docker build` of this image, and a container started from it. Your build is the
+  first. §5 says what a good first start looks like and what to send back if it is not.
+- **The kit in the tags up to v0.163.0 does not start.** Its file list had stood at 0.110.0's while the adapter
+  grew: an image built from any tag from v0.119.3 (at the latest) to v0.163.0 stops at start with "Cannot find
+  module". The corrected kit is on the main branch and in every tag after v0.163.0. §4a takes it from main for
+  v0.163.0.
+- **Two things a provider owes its wallets do not work under Docker yet** (§9): closing a wallet's channels when
+  it comes back with only its 12 words (recover-close), and the lease. Both call `lncli`, and the image has none.
+  If you want to offer either, use one of the other guides.
 
 ---
 
@@ -24,9 +34,9 @@ Three machines appear in the commands:
 
 | label | what it is |
 |---|---|
-| **[NODE]** | the Linux box that runs LND and will run the adapter — your Umbrel, RaspiBlitz, Ubuntu node (or, later, the Start9) |
+| **[NODE]** | the Linux box that runs LND and will run the adapter — your Umbrel, RaspiBlitz, Ubuntu node |
 | **[DESK]** | your own computer, used to ssh into the others and to read the registry |
-| **[VPS]** | the small rented server of the direct door (§7 only) |
+| **[VPS]** | the small rented server of the direct way in (§7 only) |
 
 Replace every `<...>` with your value before pressing Enter.
 
@@ -34,20 +44,26 @@ Replace every `<...>` with your value before pressing Enter.
 
 ## 1. Before you start — what the node must have
 
-### 1a. LND, and the Terminus patch
+### 1a. LND (Terminus), on LND 0.21.8
 
-The adapter opens every channel to a wallet as a **static-remote-key channel without anchors** (`LSPS2_COMMITMENT_TYPE=STATIC_REMOTE_KEY`), and it opens them **zero-conf** (the wallet can receive before the funding confirms). Stock LND refuses that pair — its channel-type whitelist has no zero-conf case without anchors (`rpcserver` answers "use anchors for zero-conf"). DP's **Terminus** patch adds the missing rows; it runs on both of his nodes.
+The adapter opens every channel to a wallet as a **static-remote-key channel without anchors** (`LSPS2_COMMITMENT_TYPE=STATIC_REMOTE_KEY`), and it opens them **zero-conf** (the wallet can receive before the funding confirms). Stock LND refuses that pair: its list of channel types has no zero-conf case without anchors (`rpcserver` answers "use anchors for zero-conf"). **LND (Terminus)** is LND 0.21.8 with three small patches. The first adds the missing channel type ([the patch, 62 lines](https://github.com/dav1dpgit/lnd/commit/cf8f0d2cbdf380e038f180aa9adb5c4377f95f83)). The second hands the two async payments messages to the offers helper. The third forwards a payment held for a closed payee when it is let go while the paying wallet is closed.
 
-Why not anchors: the LiJ wallet refuses an anchors channel from its own provider (engine v312+, DP's ruling of 2026-10-07 — "the user is aware, JIT channels fail in plain sight"). A provider on stock LND therefore opens no channel to any LiJ wallet. So:
+Why not anchors: a LiJ wallet's 12 words alone recover a static-remote-key channel, and the wallet refuses an anchors channel from its own provider (engine v312+). A provider on stock LND therefore opens no channel to any LiJ wallet.
 
-- **A Start9:** the Terminus LND ships as a StartOS *flavor* of the LND package (DP's ruling 2026-10-10). It is being packaged separately and is not part of this runbook. Until it is installed, the adapter can run, register and answer, but every JIT open fails.
-- **Any other Linux box:** build LND from DP's fork with the patch (`dav1dpgit/lnd`; the patch file lives in the wallet repository at `ops/lnd-terminus/lnd-terminus.patch`). The ritual is the UM890's: re-apply on every LND upgrade.
+**It exists for LND 0.21.8 only.** LND 0.22 no longer opens this channel type, and the patches do not apply to it. A node on LND 0.22 or higher cannot serve LiJ wallets today, and LND's data does not go back to a lower version. Stay on LND 0.21.8 until LND (Terminus) for a higher version is published.
 
-The LND version on both of DP's nodes is 0.20.x/0.21.x-beta; the macaroon recipe (§3) checks its URI names against your build.
+The way to it, by box:
+
+- **An Umbrel:** the Lightning app's LND is changed for the published image — `docs/umbrel-operator-guide.md`, "Install LND (Terminus)". Run on a Raspberry Pi Umbrel.
+- **A Start9:** the LND (Terminus) package — §2.
+- **A plain Linux node (Intel / AMD) with LND 0.21.8 under systemd:** the ready-built `lnd` and `lncli` — `docs/adapter-standalone-setup.md` §1. Run on the author's own node.
+- **Any other box** (another machine type, a RaspiBlitz): build LND from the tag `terminus-v0.21.8-beta-3` of https://github.com/dav1dpgit/lnd, the way your box builds LND. Not run by the author on a RaspiBlitz.
+
+After it, `lncli version` shows, for lnd, `0.21.8-beta` and the commit hash `20554ff617fdb510f67a1f8aba5994db5cc3fa88`.
 
 ### 1b. lnd.conf lines the adapter depends on
 
-Zero-conf + alias channels need two protocol switches, and the adapter's open-channel path assumes LND lets more than one inbound pending channel per peer. In `lnd.conf` (on a Start9: *LND → Actions → Channel Settings* has the first two as switches — Start9's LND package, read 2026-10-06):
+Zero-conf + alias channels need two protocol switches, and the adapter's open-channel path assumes LND lets more than one inbound pending channel per peer. In `lnd.conf`:
 
 ```
 [protocol]
@@ -68,7 +84,7 @@ Check on the box — **[NODE]**:
 grep -nE "^(protocol\.zero-conf|protocol\.option-scid-alias|maxpendingchannels|restlisten|rpclisten)" ~/.lnd/lnd.conf
 ```
 
-(Umbrel: the file is `~/umbrel/app-data/lightning/data/lnd/umbrel-lnd.conf`; RaspiBlitz: `/mnt/hdd/lnd/lnd.conf`.)
+(RaspiBlitz: `/mnt/hdd/lnd/lnd.conf`. Umbrel: do not look for these lines by hand — the Umbrel guide sets the two protocol switches in its step 7 of "Install LND (Terminus)" and the pending channels in "After install", 5.)
 
 ### 1c. Money
 
@@ -94,64 +110,27 @@ Both must answer. Umbrel and RaspiBlitz ship Docker. A plain Ubuntu node: `sudo 
 
 ---
 
-## 2. Start9 (StartOS) — what the box allows today
+## 2. Start9 (StartOS)
 
-Read on 2026-10-19 from Start9's own documentation and the LND package's README. Sources are named by URL.
+This kit does not run on a Start9: StartOS runs no Docker ("StartOS does not use Docker or Podman; standard container tooling will not work" — Start9's own documentation, docs.start9.com/start-os/0.4.0.x/service-containers.html).
 
-**What StartOS runs.** StartOS 0.4.0 (released July 2026; Start9's announcement on X dated 2026-07-30; the 0.4.0.1 follow-up about two months before this note) replaced its service runtime: *"LXC container runtime — replacing Docker/Podman"* (release notes, github.com/Start9Labs/start-technologies release start-os/v0.4.0). Its docs say plainly: *"StartOS does not use Docker or Podman; standard container tooling will not work"* (docs.start9.com/start-os/0.4.0.x/service-containers.html). The 0.3.5.x line before it ran services under **Podman** (`sudo podman exec -it SERVICE-NAME COMMAND`, docs.start9.com/0.3.5.x/user-manual/container-access). There is no StartOS 0.3.6 in Start9's docs or release list; 0.3.5.1 is the last 0.3.x and the required step before 0.4.0 (docs.start9.com/start-os/0.4.0.x/update-040.html).
-
-**SSH.** Allowed and documented: *System → SSH → Add Key*, then `ssh start9@<server-name>.local`; "The SSH user is `start9`, not `root`." Start9 calls it advanced: "you can cause permanent damage to your server, potentially resulting in loss of data" (docs.start9.com/start-os/0.4.0.x/ssh.html).
-
-**Where LND's files are on the host.** Service volumes live at `/media/startos/data/package-data/volumes/<PACKAGE>/data/<VOLUME>` (service-containers.html). LND's package keeps everything in its `main` volume, mounted at `/root/.lnd` inside the container (github.com/Start9Labs/lnd-startos README), so on the host:
-
-```
-/media/startos/data/package-data/volumes/lnd/data/main/tls.cert
-/media/startos/data/package-data/volumes/lnd/data/main/data/chain/bitcoin/mainnet/admin.macaroon
-```
-
-(the 0.3.x path was `/embassy-data/package-data/volumes/lnd/data/main/...`, Start9 community thread 311, 2023.) The paths are read from documents, not from a live box: confirm with `sudo ls` before using them. Start9's own warning: "Do not modify volume files on the host while the service is running" — the adapter only reads `tls.cert`.
-
-**Reaching LND's REST and gRPC from the host.** Every service sits on one internal bridge, `lxcbr0`, with the OS at `10.0.3.1`; a dependency is reached at `10.0.3.1:<assigned external port>`, and *"that external port is not guaranteed and can only be read at runtime"* (docs.start9.com/packaging/0.4.0.x/service-to-service.html). The `lnd.startos` hostnames of 0.3.x are deprecated. On the host, `start-cli package host binding list` shows LND's bindings (docs.start9.com/start-os/0.4.0.x/cli-reference.html). LND's gRPC is passed through without a TLS rewrap, so a client sees LND's own certificate (lnd-startos README, "gRPC can't pass through a TLS-terminating path"). So a process on the host **can** reach LND's REST and gRPC — at an address and port it must read from `start-cli` first, not `localhost:8080`.
-
-**Running something that is not a package.** Start9 does not document any way to run your own software on the host, and says "StartOS does not use Docker or Podman." Installing Docker over SSH onto the host would be unsupported, and Start9 gives no promise that host changes survive a StartOS update (its FAQ's one example of a host change says: "after a StartOS update, check that it is still present and re-create it if needed"). DP's ruling (2026-10-06) is that the LSP runs **on the Start9 itself**, not on a second box.
-
-**So, plainly:** on a Start9 the clean path is the **StartOS package** (an `.s9pk` that runs the adapter as a service, with LND as a dependency and the Terminus LND as a flavor) — being built separately. This Docker kit is the path for every other Linux node. A Start9 operator can do three things today: (1) add an SSH key and confirm the LND paths and bindings above, so the package work has real values; (2) bake the macaroon (§3) — it is needed either way; (3) set up the direct door's VPS (§7) — it does not depend on how the adapter runs. Everything in §4–§6 waits for the package.
+A Start9 uses two StartOS packages instead: LND (Terminus) and the LIJOX Adapter. Their step-by-step cards, **New install** and **Update**, are in https://github.com/dav1dpgit/lijox-adapter-startos under `docs/cards/`. They have run on a Start9 since 2026-11-19.
 
 ---
 
-## 3. Bake the adapter's macaroon
+## 3. The adapter's key
 
-The adapter never gets your admin macaroon. You bake a key with exactly the 29 permissions in `bake-permissions-nodelegate.json` (the delegate-free recipe — the key DP's second node runs). `bake-permissions.json` is the 37-permission key for a provider that also offers delegated spends (chits) and wants the console's PL and on-chain panes: it adds `AddInvoice`, `GetNodeInfo`, `SendPaymentSync` (which newer LND builds reject — bake without it) and five read-only ones (`ChannelBalance`, `ClosedChannels`, `ForwardingHistory`, `GetTransactions`, `PendingSweeps`); `MACAROON.md` explains each. Start with the 29. The recipe is `lncli bakemacaroon --root_key_id <id> <uri: entries>`. Root key id 4546 means the key can be revoked alone later (`lncli deletemacaroonid 4546`).
+The adapter never gets your admin macaroon. It runs on a key of its own (a macaroon) with only the rights it uses: the 42 in `bake-permissions-nodelegate.json`. `MACAROON.md` lists each one and why. `bake-permissions.json` has 47: it adds five for a provider that also offers delegated spends (chits) and wants the Console's PL and on-chain panes. Start with the 42. Both files carry root key id 4546, so this key can be revoked alone later (`lncli deletemacaroonid 4546`).
 
-First check LND knows every name — **[NODE]** (Umbrel: put `docker exec lightning_lnd_1 ` in front of `lncli`; Start9 0.4: `start-cli package attach lnd -- lncli ...`):
+You bake it in §4f, once the `.env` exists: a helper asks LND for the key, tries it, and writes it into the `.env`. It prints counts, never the key.
 
-```
-lncli listpermissions | grep -cE "GetInfo|AddHoldInvoice|HtlcInterceptor|AbandonChannel|SendPaymentV2"
-```
-
-Expect `5` or more. Then bake — one command, long, into a file in your home folder — **[NODE]**:
+First check your LND knows the names — **[NODE]** (Umbrel: put `docker exec lightning_lnd_1 ` in front of `lncli`):
 
 ```
-lncli bakemacaroon --save_to ~/lijox-adapter.macaroon --root_key_id 4546 uri:/lnrpc.Lightning/GetInfo uri:/lnrpc.Lightning/SignMessage uri:/lnrpc.Lightning/ListChannels uri:/lnrpc.Lightning/PendingChannels uri:/lnrpc.Lightning/AbandonChannel uri:/lnrpc.Lightning/WalletBalance uri:/lnrpc.Lightning/GetChanInfo uri:/lnrpc.Lightning/QueryRoutes uri:/lnrpc.Lightning/ListPeers uri:/lnrpc.Lightning/ConnectPeer uri:/lnrpc.Lightning/LookupInvoice uri:/lnrpc.Lightning/OpenChannelSync uri:/lnrpc.Lightning/UpdateChannelPolicy uri:/lnrpc.Lightning/SendCustomMessage uri:/lnrpc.Lightning/SubscribeCustomMessages uri:/invoicesrpc.Invoices/AddHoldInvoice uri:/invoicesrpc.Invoices/SettleInvoice uri:/invoicesrpc.Invoices/CancelInvoice uri:/routerrpc.Router/HtlcInterceptor uri:/routerrpc.Router/SendToRouteV2 uri:/chainrpc.ChainNotifier/RegisterBlockEpochNtfn uri:/chainrpc.ChainNotifier/RegisterConfirmationsNtfn uri:/chainrpc.ChainNotifier/RegisterSpendNtfn uri:/walletrpc.WalletKit/PublishTransaction uri:/walletrpc.WalletKit/EstimateFee uri:/lnrpc.Lightning/DecodePayReq uri:/lnrpc.Lightning/ListPayments uri:/lnrpc.Lightning/VerifyMessage uri:/routerrpc.Router/SendPaymentV2
+lncli listpermissions | grep -cE "GetInfo|AddHoldInvoice|HtlcInterceptor|FundPsbt|GetBestBlock"
 ```
 
-Turn it into the hex the `.env` wants — **[NODE]** (`od` is on every box; `xxd` may be missing):
-
-```
-od -An -v -tx1 ~/lijox-adapter.macaroon | tr -d ' \n'
-```
-
-(The hex ends without a line break; press Enter once to get your prompt back.)
-
-Copy the one long line; it is `LIJ_ADAPTER_MACAROON_HEX` in §4. Then delete the file — **[NODE]**:
-
-```
-rm ~/lijox-adapter.macaroon
-```
-
-If `bakemacaroon` refuses one name (`invalid permission action`), your LND does not have that RPC; remove that one `uri:` and bake again — the adapter says at boot which rail is missing it.
-
-Without `lncli` (Umbrel without the docker wrapper, or a box where you only have the admin macaroon file): `MACAROON.md` has the REST form — POST the same list to LND's `/v1/macaroon`.
+Expect `5` or more.
 
 ---
 
@@ -178,28 +157,46 @@ git -C /opt/lijox fetch --tags
 ```
 
 ```
-git -C /opt/lijox checkout v0.110.0
+git -C /opt/lijox checkout v0.163.0
 ```
 
 ```
-sha256sum /opt/lijox/lij-adapter.js /opt/lijox/tatara.js /opt/lijox/tatara-list.js /opt/lijox/tatara-host.js /opt/lijox/tatara-nostr.js /opt/lijox/nip04.js /opt/lijox/config.env.example /opt/lijox/package.json
+git -C /opt/lijox rev-parse --short HEAD
 ```
 
-Open `RELEASES.md`, find the row `0.110.0`, and compare every hash. A file the row calls "unchanged" keeps the hash of the last row that named it. One mismatch = stop and ask.
+It prints the id of the commit the tag names. GitHub's list of tags for the repository shows the same id beside `v0.163.0`.
+
+```
+sha256sum /opt/lijox/lij-adapter.js /opt/lijox/uptime-watch.js
+```
+
+Open `/opt/lijox/RELEASES.md`, find the row `0.163.0`, and compare both hashes: they are the two files that row names. A file a row does not name keeps the hash of the last row that named it; check any other file against that row the same way. One mismatch = stop and ask.
+
+**For v0.163.0 only — the kit's own folder from main.** The Dockerfile in the tag v0.163.0 leaves out files the adapter needs (the head of this guide says why). Take the kit's folder, and nothing else, from the main branch — **[NODE]**:
+
+```
+git -C /opt/lijox checkout origin/main -- ops/docker
+```
+
+```
+git -C /opt/lijox status --short
+```
+
+Only files under `ops/docker/` are listed. The adapter's own files stay the tag's. From the first tag after v0.163.0 on, skip these two commands: the tag carries the corrected kit.
 
 ### 4b. Build the image
 
 **[NODE]** (a few minutes; it downloads the Node.js base image and the adapter's dependencies):
 
 ```
-docker build -f /opt/lijox/ops/docker/Dockerfile -t lijox-adapter:v0.110.0 /opt/lijox
+docker build -f /opt/lijox/ops/docker/Dockerfile -t lijox-adapter:v0.163.0 /opt/lijox
 ```
 
-The last line is `naming to docker.io/library/lijox-adapter:v0.110.0`. If `npm ci` fails inside the build, send back the last twenty lines; nothing is on your box yet.
+The last line is `naming to docker.io/library/lijox-adapter:v0.163.0`. If `npm ci` fails inside the build, send back the last twenty lines; nothing is on your box yet.
 
 ### 4c. The state folder
 
-The adapter keeps its state (registries, sealed kits, tapes, the PL ledger, console notes) in one folder on the box, owned by the container's user (uid 1000). **[NODE]**:
+The adapter keeps its state (registries, encrypted kits, tapes, the PL ledger, console notes) in one folder on the box, owned by the container's user (uid 1000). **[NODE]**:
 
 ```
 sudo mkdir -p /opt/lijox-data
@@ -261,10 +258,10 @@ Fill these lines (the file explains each; the rest can stay):
 | `PUBLIC_HTTPS_URL` | `https://lsp.<yourdomain>` — the name you will create in §6 |
 | `PUBLIC_WSS_URL` | `wss://ws.<yourdomain>` — the second name from §6 |
 | `WS_ALLOWED_ORIGINS` | `https://lightninginajar.xyz` (as shipped) |
-| `LIJ_ADAPTER_MACAROON_HEX` | the hex line from §3 |
+| `LIJ_ADAPTER_MACAROON_HEX` | leave it empty — §4f writes it |
 | `NODE_NAME` | the name wallets will see |
-| `LSPS2_COMMITMENT_TYPE` | `STATIC_REMOTE_KEY` (only with the Terminus LND — §1a) |
-| `LIJOX_REGISTRY` | leave the line commented out for now (registry-free); §6c turns it on |
+| `LSPS2_COMMITMENT_TYPE` | `STATIC_REMOTE_KEY` (only with LND (Terminus) — §1a) |
+| `LIJOX_REGISTRIES` | leave the line commented out for now (registry-free); §6c turns it on |
 | `PUBLIC_REACH` | `cloudflare` for §6, `direct` for §7 |
 
 **[NODE]**:
@@ -274,6 +271,22 @@ openssl rand -hex 32
 ```
 
 `ADAPTER_SECRET` is the route token the registry hands to every wallet. It is public by design and protects nothing — it is not an admin secret (KNOWN-FINDINGS 2026-09-10).
+
+### 4f. Bake the key into the .env
+
+The helper asks LND for a key with exactly the rights in the file, tries it on one read, keeps a copy of the `.env` beside it, and writes the one line `LIJ_ADAPTER_MACAROON_HEX=`. It must end with `DONE`. **[NODE]** — a plain node:
+
+```
+python3 /opt/lijox/ops/rebake.py /opt/lijox/bake-permissions-nodelegate.json /opt/lijox/ops/docker/.env
+```
+
+An Umbrel (its `lncli` is inside the Lightning app's container):
+
+```
+python3 /opt/lijox/ops/rebake.py /opt/lijox/bake-permissions-nodelegate.json /opt/lijox/ops/docker/.env "docker exec lightning_lnd_1 lncli"
+```
+
+`STOPPED: LND did not bake the key` with `invalid permission action` means your LND does not know one of the names: it is not LND (Terminus) 0.21.8 (§1a). Without `lncli` at all, `MACAROON.md` has the REST form.
 
 ---
 
@@ -294,19 +307,21 @@ What a good first start prints, in order (Ctrl-C leaves the log; the adapter kee
 1. `[Doctor] LND REST reachable, macaroon accepted, node identity matches (03…).` — the baked key works and `NODE_PUBKEY` is right.
 2. `[Doctor] LND gRPC port reachable at localhost:10009.`
 3. `[Doctor] all checks passed.`
-4. The banner: `LIJOX Adapter v0.110.0`.
+4. The banner: `LIJOX Adapter v0.163.0`.
 5. `[Startup] LND connected: <alias> (N active channels, pubkey 03…)`
 6. `[Startup] HtlcInterceptor: subscribed` — the JIT path is live.
-7. `[Registry] no registry configured — running registry-free` (until §6c), or `[Registry] Registered: { ok: true … }`.
+7. `[Registry] no registry configured — running registry-free` (until §6c), or `[Registry] Registered at <registry>: { ok: true … }`.
 8. `[Startup] HTTP API listening on port 7000`
 
-If the doctor prints `The adapter found problems it cannot start with:` it says in one sentence what to fix (the certificate path, the macaroon, the ports). The container restarts every few seconds until it is fixed; `docker compose logs` keeps showing the same sentence. Fix `.env` with `nano` (it writes the file in place) or by appending a line, then:
+Other lines stand between these: one for each part that is on or off (`[MERGE]`, `[WHOLE]`, `[NWC]`, `[Uptime]` and more). §9a says what the new ones mean.
+
+If the doctor prints `The adapter found problems it cannot start with:` it says in one sentence what to fix (the certificate path, the macaroon, the ports). The container restarts every few seconds until it is fixed; `docker compose logs` keeps showing the same sentence. A line `Error: Cannot find module` instead means the image was built from the tag's own kit: do the two commands at the end of §4a and build again (§4b). Fix `.env` with `nano` (it writes the file in place) or by appending a line, then:
 
 ```
 docker compose -f /opt/lijox/ops/docker/docker-compose.yml restart
 ```
 
-One Docker detail worth knowing: `.env` is mounted into the container as a single file. `nano` and `>>` change that same file, and a restart reads the change. A tool that writes a NEW file under the old name (`sed -i`, some editors' "safe save") leaves the container looking at the old one; after such a tool, re-create instead of restart:
+One Docker detail worth knowing: `.env` is mounted into the container as a single file. `nano` and `>>` change that same file, and a restart reads the change. A tool that writes a NEW file under the old name (`sed -i`, some editors' "safe save", and the key helper of §4f) leaves the container looking at the old one; after such a tool, re-create instead of restart:
 
 ```
 docker compose -f /opt/lijox/ops/docker/docker-compose.yml up -d --force-recreate
@@ -328,9 +343,9 @@ docker compose -f /opt/lijox/ops/docker/docker-compose.yml ps
 
 ---
 
-## 6. The front door, way one: a Cloudflare tunnel (the default for a first install)
+## 6. The way in, one: a Cloudflare tunnel (the simplest for a first install)
 
-The wallets are browsers. They need two public `https://` / `wss://` names that reach your adapter's ports 7000 and 7001 with a real certificate. The Cloudflare tunnel is the honest default for a first install: no inbound port at home, no certificate to manage, free. Its cost, stated plainly: Cloudflare ends the TLS and sees the plaintext of the wallet API (not the Lightning traffic — the websocket carries Noise-encrypted Lightning transport, and peers reach LND directly). Your registry record will carry the word `cloudflare` and wallets will show it as a badge (§6d). The direct door (§7) is the private alternative; you can run both.
+The wallets are browsers. They need two public `https://` / `wss://` names that reach your adapter's ports 7000 and 7001 with a real certificate. The Cloudflare tunnel is the simplest for a first install: no inbound port at home, no certificate to manage, free. Its cost, stated plainly: Cloudflare ends the TLS and sees the plaintext of the wallet API (not the Lightning traffic — the websocket carries Noise-encrypted Lightning transport, and peers reach LND directly). Your registry record carries the word `cloudflare`, wallets show it, and a wallet user may refuse it (§6e). The direct way in (§7) is the private one and the first choice once you are running; you can run both.
 
 ### 6a. Domain and tunnel
 
@@ -347,7 +362,7 @@ Run those two commands as the page shows them — **[NODE]** (they are the page'
 
    Nothing under *Additional settings* needs changing; websockets are on by default.
 
-### 6b. Prove the door
+### 6b. Prove the public address
 
 **[DESK]**:
 
@@ -359,14 +374,14 @@ The same JSON as the local receipt. A `530` or `1033` error page means the tunne
 
 ### 6c. Register with the registry
 
-The registry is the list every LiJ wallet reads. `https://lij-worker.dp-a95.workers.dev` is the LiJ registry (any other LIJOX registry works the same way; no line = run registry-free). Now that the door answers, append the line to `.env` — **[NODE]** (a dated copy first, the appended line, the diff, then a restart):
+The registry is the list every LiJ wallet reads. The LIJOX registry has two addresses, `https://registry.lightninginajar.xyz` and `https://lij-worker.dp-a95.workers.dev`; the adapter registers at both and the first is the one it reads (any other LIJOX registry works the same way; no line = run registry-free). Now that your public address answers, append the line to `.env` — **[NODE]** (a dated copy first, the appended line, the diff, then a restart):
 
 ```
 cp /opt/lijox/ops/docker/.env /opt/lijox/ops/docker/.env.bak-$(date +%F)
 ```
 
 ```
-printf '\n# registry, added %s\nLIJOX_REGISTRY=https://lij-worker.dp-a95.workers.dev\n' "$(date +%F)" >> /opt/lijox/ops/docker/.env
+printf '\n# registry, added %s\nLIJOX_REGISTRIES=https://registry.lightninginajar.xyz,https://lij-worker.dp-a95.workers.dev\n' "$(date +%F)" >> /opt/lijox/ops/docker/.env
 ```
 
 ```
@@ -378,16 +393,17 @@ docker compose -f /opt/lijox/ops/docker/docker-compose.yml restart
 ```
 
 ```
-docker compose -f /opt/lijox/ops/docker/docker-compose.yml logs --tail=60 | grep -E "Registry|Doctor|Adapter v"
+docker compose -f /opt/lijox/ops/docker/docker-compose.yml logs --tail=150 | grep -E "Registry|Doctor|Adapter v|Uptime"
 ```
 
 The receipts in the log:
 
-- `[Registry] Registering with https://lij-worker.dp-a95.workers.dev`
-- `[Registry] route 1 cloudflare: https://lsp.<yourdomain> — HTTP 200 through Cloudflare (cf-ray)` — the adapter checked its own front door
-- `[Registry] Registered: { ok: true, … }`
+- `[Registry] Registering with https://registry.lightninginajar.xyz, https://lij-worker.dp-a95.workers.dev`
+- `[Registry] route 1 cloudflare: https://lsp.<yourdomain> — HTTP 200 through Cloudflare (cf-ray)` — the adapter checked its own public address
+- `[Registry] Registered at https://registry.lightninginajar.xyz: { ok: true, … }`, and the same for the second address
+- `[Uptime] providers check each other: on — every 10 minutes, …` (§9a)
 
-The record is signed by your node key (LND `signmessage` over the whole record); the registry refuses an unsigned or altered one. The adapter re-registers every `LIJOX_REGISTER_EVERY_HOURS` (6); the registry marks a record stale after 24 hours without one.
+The record is signed by your node key (LND `signmessage` over the whole record); the registry refuses an unsigned or altered one. Since 0.161.0 it also states your terms, read from the settings that are enforced: the fee to open a channel, the smallest channel, the days of silence before a channel is closed. The adapter re-registers every `LIJOX_REGISTER_EVERY_HOURS` (6); the registry marks a record stale after 24 hours without one.
 
 ### 6d. See yourself listed
 
@@ -397,21 +413,21 @@ The record is signed by your node key (LND `signmessage` over the whole record);
 curl -s https://lij-worker.dp-a95.workers.dev/lsps | python3 -m json.tool | grep -B4 -A24 "<your NODE_NAME>"
 ```
 
-Your record shows `endpoint`, `wss_url`, `pubkey`, the fees and limits, and (0.108.0) a `routes` list — each door with its `reach`. Then the real test: in a LiJ wallet, *Connections → Switch LSP* → pick your name → receive a small payment. The JIT open lands from your node; the adapter's log shows `[LSPS2] opening …-sat channel to 03…`.
+Your record shows `endpoint`, `wss_url`, `pubkey`, the fees and limits, your `terms`, and a `routes` list — each way in with its `reach`. Then the real test: in a LiJ wallet, *Connections → Switch LSP* → pick your name → receive a small payment. The JIT open lands from your node; the adapter's log shows `[LSPS2] opening …-sat channel to 03…`.
 
-### 6e. The direct door and the wallet's "Reach my provider" dial — what is live and what is coming
+### 6e. Direct or Cloudflare — what the wallet does with it
 
-Since adapter 0.108.0 the provider side is built: the registry record carries a `routes` list, every door with its `reach` — `cloudflare` or `direct` — from `PUBLIC_REACH` for door 1 and `ROUTE_2_*` for a second door (`lijox-register:v4`, registry 0.13.0+). The adapter keeps the word honest without you: a door that claims `direct` but answers with Cloudflare's own header is registered as `cloudflare` and the journal says so. On the wallet side this is **upcoming, not live**: the LiJ wallet will read `routes`, show the reach as a badge beside your name, and gain a "Reach my provider" dial on which a user can refuse Cloudflare — the wallet then takes your `direct` door only, or none. Until that wallet release, wallets read the first door (your `PUBLIC_HTTPS_URL` / `PUBLIC_WSS_URL`) as they always have, whatever its reach. Register both doors (§7g) and nothing changes for today's wallets; tomorrow's choose.
+The registry record carries a `routes` list: every way in with its `reach`, `cloudflare` or `direct`, from `PUBLIC_REACH` for the first and `ROUTE_2_*` for a second. The adapter keeps the word true without you: a way in that claims `direct` but answers with Cloudflare's own header is registered as `cloudflare`, and the log says so. The LiJ wallet reads the list and shows each provider's reach. Its setting "Reach my provider" (Privacy → Network) is "directly when possible" unless the user changes it, and it can be set to "never through Cloudflare": such a wallet takes your `direct` way in only, or none. Register both (§7g) and every wallet can reach you.
 
 ---
 
-## 7. The front door, way two: the direct door (the VPS relay kit)
+## 7. The way in, two: direct (the VPS relay kit)
 
-The private door. A small rented server with a fixed address passes two TCP ports down a WireGuard tunnel to your node as raw bytes — port 443 (the wallet API and websocket) and port 9735 (Lightning peers). **TLS ends on your node**, in Caddy, with Let's Encrypt certificates the node gets itself through the relay. The rented server sees the names clients ask for (TLS SNI), client addresses and byte counts — never the content. The kit is `ops/relay/`; its README is the long form. DP's own relay runs this way (Hetzner, 2026-10-19). What follows is the kit's eight steps, one command per box.
+The private way in. A small rented server with a fixed address passes two TCP ports down a WireGuard tunnel to your node as raw bytes — port 443 (the wallet API and websocket) and port 9735 (Lightning peers). **TLS ends on your node**, in Caddy, with Let's Encrypt certificates the node gets itself through the relay. The rented server sees the names clients ask for (TLS SNI), client addresses and byte counts — never the content. The kit is `ops/relay/`; its README is the long form. The author's own relay has run this way since 2026-10-19. What follows is the kit's eight steps, one command per box.
 
 ### 7a. Rent the server
 
-**[DESK]**, in a browser: any provider with a fixed IPv4. Hetzner Cloud is the one DP uses: hetzner.com → *Cloud* → sign up → *New project* → *Add server* → a location near you → image *Ubuntu 24.04* (or the newest Ubuntu offered) → the smallest type (CX22 / CPX11, about €4 a month) → *SSH key*: paste your public key. Its firewall (the provider's): inbound 22/tcp, 443/tcp, 9735/tcp, 51820/udp, ICMP. Note the address: `<VPS_IP>`.
+**[DESK]**, in a browser: any provider with a fixed IPv4. Sign up → a new server → a location near you → image *Ubuntu 24.04* (or the newest Ubuntu offered) → the smallest type (about €4 a month) → *SSH key*: paste your public key. Its firewall (the provider's): inbound 22/tcp, 443/tcp, 9735/tcp, 51820/udp, ICMP. Note the address: `<VPS_IP>`.
 
 Your SSH public key, if you have one — **[DESK]**:
 
@@ -547,14 +563,14 @@ The same JSON. Caddy listens on the tunnel address `10.9.0.2` only — nothing o
 
 ### 7g. Tell the adapter
 
-Caddy writes each client's real address into `x-forwarded-for`, so the adapter must be told to trust it (never behind Cloudflare alone). And the record should carry both doors. Append to `.env` — **[NODE]** (a dated copy first, then the appended lines, then the diff):
+Caddy writes each client's real address into `x-forwarded-for`, so the adapter must be told to trust it (never behind Cloudflare alone). And the record should carry both ways in. Append to `.env` — **[NODE]** (a dated copy first, then the appended lines, then the diff):
 
 ```
 cp /opt/lijox/ops/docker/.env /opt/lijox/ops/docker/.env.bak-$(date +%F)
 ```
 
 ```
-printf '\n# direct door (ops/relay), added %s\nTRUST_FORWARDED_FOR=true\nROUTE_2_REACH=direct\nROUTE_2_HTTPS_URL=https://direct-lsp.<yourdomain>\nROUTE_2_WSS_URL=wss://direct-ws.<yourdomain>\n' "$(date +%F)" >> /opt/lijox/ops/docker/.env
+printf '\n# direct way in (ops/relay), added %s\nTRUST_FORWARDED_FOR=true\nROUTE_2_REACH=direct\nROUTE_2_HTTPS_URL=https://direct-lsp.<yourdomain>\nROUTE_2_WSS_URL=wss://direct-ws.<yourdomain>\n' "$(date +%F)" >> /opt/lijox/ops/docker/.env
 ```
 
 ```
@@ -571,7 +587,7 @@ docker compose -f /opt/lijox/ops/docker/docker-compose.yml restart
 docker compose -f /opt/lijox/ops/docker/docker-compose.yml logs --tail=60 | grep Registry
 ```
 
-Receipt: `[Registry] route 2 direct: https://direct-lsp.<yourdomain> — HTTP 200 without Cloudflare's header`, then `Registered: { ok: true … }`. Your record now lists two doors. When you want the direct door **first** (what today's wallets read), swap: make the direct names `PUBLIC_HTTPS_URL` / `PUBLIC_WSS_URL` with `PUBLIC_REACH=direct`, and the Cloudflare names `ROUTE_2_*` with `ROUTE_2_REACH=cloudflare` — appended lines again, restart again. DP's ruling 2026-10-19: providers who keep Cloudflare as set up today may, unchanged; the badge tells the user.
+Receipt: `[Registry] route 2 direct: https://direct-lsp.<yourdomain> — HTTP 200 without Cloudflare's header`, then `Registered at …: { ok: true … }`. Your record now lists two ways in. When you want the direct one **first**, swap: make the direct names `PUBLIC_HTTPS_URL` / `PUBLIC_WSS_URL` with `PUBLIC_REACH=direct`, and the Cloudflare names `ROUTE_2_*` with `ROUTE_2_REACH=cloudflare` — appended lines again, restart again. A provider may keep Cloudflare as its only way in; the wallet shows the user which it is.
 
 ### 7h. Lightning over the relay
 
@@ -613,23 +629,41 @@ It prints a `CONSOLE_TOTP_SECRET=…` line and a setup key for your authenticato
 ssh -L 7004:127.0.0.1:7004 <user>@<node-lan-address>
 ```
 
-and open `http://127.0.0.1:7004/console` in a browser. Panes: Guardrails (fees, the JIT guard, the lease), Front doors (0.108.0 — each route and its reach as registered), Node, Channels, Wallets served, Registry, PL, Settings (read-only).
+and open `http://127.0.0.1:7004/console` in a browser. It shows your node, its channels and the wallets served, the guardrails (fees, the JIT guard, the lease), each way in and its reach as registered, the registry, the PL, merges and held payments, and every setting with the value in force. The README's section "The operator console" has the whole of it.
 
 ---
 
 ## 9. Things that differ under Docker
 
-- **The lease and recover-close shell out to `lncli`** (`LEASE_LNCLI`), and there is no `lncli` inside the image. The lease is off by default (`LEASE_ENABLE=false`) — leave it off on a Docker install for now. `recover-close` (a wallet back with only its words asks you to force-close its channels) also needs it; on a Docker install that route answers `close_failed` until a way to reach `lncli` is settled. On an Umbrel the systemd install used `LEASE_LNCLI=docker exec lightning_lnd_1 lncli`; from inside a container that needs the Docker socket mounted, which is a large permission — not in this kit. Open item; ask before enabling.
+- **The lease and recover-close call `lncli`** (`LEASE_LNCLI`), and there is no `lncli` inside the image. The lease is off by default (`LEASE_ENABLE=false`) — leave it off on a Docker install. `recover-close` (a wallet back with only its 12 words asks you to force-close its channels, so that its balance comes home to its own address) also needs it: on a Docker install that route answers `close_failed`, and you would have to close that wallet's channels by hand when its user asks you. It is something a LIJOX provider owes its wallets, so say it to your wallet users or use one of the other guides. On an Umbrel the adapter beside the Lightning app uses `LEASE_LNCLI=docker exec lightning_lnd_1 lncli`; from inside a container that needs the Docker socket mounted, which is a large permission — not in this kit. Still open at 0.163.0.
 - **No systemd watchdog.** The unit's `WatchdogSec=90` restarts a stalled adapter on a systemd install. Under Docker the `HEALTHCHECK` marks the container unhealthy but Docker does not restart on that by itself; `ops/docker/README.md` names `autoheal` if you want it.
 - **Logs** are Docker's (`docker compose logs`), capped at 10 × 20 MB, not journald.
-- **NWC, zaps answered at once (0.155.0)** is offered only when the container can leave no crash dump and none of its memory can go to swap. Under Docker that is three settings of the adapter's service in the compose file: `ulimits: { core: 0 }`, and `mem_limit` with `memswap_limit` set to the same value (no swap for the container). Without them the adapter starts as before and its log says `[NWC] answers at once: off (<which check>)`. Not run under Docker by the author: read that line after the first start. `NWC_INSTANT=false` in the env file turns it off.
+- **NWC, zaps answered at once (0.155.0)** — only if you turned NWC on (`NWC_ENABLED=true`). The adapter then offers it only when its own check of the box passes: no crash dump of the adapter, none of its memory in swap, and, where the box hands crash dumps to a program (Ubuntu and most others do), its working memory left out of them. Under Docker the first two are settings of the adapter's service in the compose file: `ulimits: { core: 0 }`, and `mem_limit` with `memswap_limit` set to the same value (no swap for the container). Docker has no setting for the third, so on such a box it stays off. Nothing else changes: the adapter starts as before and its log says `[NWC] answers at once: off (<which check>)`. Not run under Docker by the author: read that line after the first start. `NWC_INSTANT=false` in the env file turns it off.
 - **Tatara's lnd.conf reader** (`TATARA_LND_CONF`) needs the file mounted into the container; not needed unless Mix pools are on.
+- **Wallets paid by a BOLT 12 offer while closed (0.150.0)** need the offers helper, a second small program beside the adapter (the repository `lijox-lnd-offers`, its `docs/setup.md`). It is not in this kit. Off unless `OFFERS_ON=1`.
+
+### 9a. What is on or off by itself since 0.155.0
+
+Nothing to do unless you want one changed. Each is a line in `.env` (`ops/docker/env.example`, part F2) and a paragraph in `README.md`.
+
+1. **Merge a wallet's channels into one (0.159.0).** ON. A wallet with two or more channels with you can make them into one. The wallet pays you out of the channels that will close. You pay the same amount, less the fee, back to it on the same payment hash, through the one channel that stays. The wallet then closes the others. You collect only once the wallet has taken your payment: neither side can end with both. Off: `MERGE_ENABLED=false`.
+2. **A merge may open a new channel.** ON. When none of the wallet's channels has the room, you open one new channel for the merge. Off: `MERGE_NEW_CHANNEL=false`.
+3. **Merge fee.** Zero unless you set `MERGE_FEE_SATS`. The wallet also pays the mining fee of each close of a channel you opened and, for a new channel, your listed opening fee.
+4. **Pay a recipient whole for a wallet (0.157.0).** OFF. Some recipients take a Lightning payment only in one piece. When a wallet's payment would have to go in shards, you pay the recipient in one piece, and the wallet pays you the amount plus the route's fee and your own routing fee, on the same payment hash. You can collect only by paying the recipient. On: `WHOLE_ENABLED=true`.
+5. **Providers check each other (0.163.0).** ON once you are registered. Every 10 minutes your box asks every other provider on the registry's list two things: does its web address answer, and does its Lightning address take a connection. It keeps a count per provider per day for 30 days and publishes the counts, signed with your node's key, at `/v1/uptime-report` on your public address. A wallet shows the sum of what the providers saw as each provider's uptime. Your own word about yourself is never used. Off: `UPTIME_WATCH=0` — you then measure nobody; the others still measure you.
+6. **The lease, if you turned it on, is 180 days** unless you set `LEASE_DAYS` (it was 60 before 0.154.0).
+
+Off stops new ones only: a merge or a whole payment under way runs to its end.
 
 ---
 
 ## 10. Updating
 
-**[NODE]**:
+**[NODE]**. First put the kit's own files back to your present tag's, so the checkout can bring the new ones. Your `.env` and its copies are not among them and stay as they are:
+
+```
+git -C /opt/lijox checkout HEAD -- ops/docker
+```
 
 ```
 git -C /opt/lijox fetch --tags
@@ -640,66 +674,53 @@ git -C /opt/lijox checkout v<NEW>
 ```
 
 ```
+git -C /opt/lijox rev-parse --short HEAD
+```
+
+```
 sha256sum /opt/lijox/<each file the new RELEASES.md row names>
 ```
 
-Compare with the row. Then build the new image and point compose at it (a dated copy of the compose file first):
+Compare with the row. If you skip releases, do the same for each row between your old version and the new one: a file a row does not name keeps the hash of the last row that named it. Read those rows first — they are the changelog. (To v0.163.0 only: the two commands at the end of §4a as well.)
+
+The compose file that came with the tag names the tag's own image. Check it, then build that image and start it:
+
+```
+grep -n "image:" /opt/lijox/ops/docker/docker-compose.yml
+```
 
 ```
 docker build -f /opt/lijox/ops/docker/Dockerfile -t lijox-adapter:v<NEW> /opt/lijox
 ```
 
 ```
-cp /opt/lijox/ops/docker/docker-compose.yml /opt/lijox/ops/docker/docker-compose.yml.bak-$(date +%F)
-```
-
-```
-sed -i "s|image: lijox-adapter:v0.110.0|image: lijox-adapter:v<NEW>|" /opt/lijox/ops/docker/docker-compose.yml
-```
-
-```
-diff /opt/lijox/ops/docker/docker-compose.yml.bak-$(date +%F) /opt/lijox/ops/docker/docker-compose.yml
-```
-
-```
 docker compose -f /opt/lijox/ops/docker/docker-compose.yml up -d
 ```
 
-Compose re-creates the container; `/opt/lijox-data` and `.env` are untouched. The banner in `docker compose logs` must show the new version. Never run from `main`. The old image can go: `docker image rm lijox-adapter:v<OLD>`.
+```
+docker compose -f /opt/lijox/ops/docker/docker-compose.yml logs --tail=150
+```
+
+Compose re-creates the container; `/opt/lijox-data` and `.env` are untouched. The banner must show the new version. Never run the adapter's own files from `main`. The old image can go: `docker image rm lijox-adapter:v<OLD>`.
+
+**The key.** When a release's row in `RELEASES.md` says a key is baked again, run §4f again after the checkout, then `docker compose -f /opt/lijox/ops/docker/docker-compose.yml up -d --force-recreate`. A key baked from this guide before 2026-12-31 has 29 rights and today's adapter uses 42: bake it again now.
+
+**New settings.** A release may add a setting with a working default. `ops/docker/env.example` of the new tag shows every one; compare it with your `.env` when the row speaks of a new switch. §9a has the ones since 0.155.0.
 
 ---
 
 ## 11. What the provider sees and keeps
 
-**What you see.** Every wallet on your node by its node pubkey; its channels and their balances (your side and the wallet's); the payment hashes you hold for it while a payment is in flight, and the forwards you make; the IP addresses wallets connect from — logged only if you set `LOG_CLIENT_IP=on` (off by default); the sealed Black start kits wallets leave with you (ciphertext you cannot read); with NWC on, the encrypted zap requests you hold for sleeping wallets (you cannot read them). Never a preimage before the wallet releases it, never a wallet's key, never its seed.
+**What you see.** Every wallet on your node by its node pubkey; its channels and their balances (your side and the wallet's); the payment hashes you hold for it while a payment is in flight, and the forwards you make; the IP addresses wallets connect from — logged only if you set `LOG_CLIENT_IP=on` (off by default); the encrypted Black start kits wallets leave with you (you cannot read them); with NWC on, the encrypted zap requests you hold for sleeping wallets (you cannot read them). Never a preimage before the wallet releases it, never a wallet's key, never its seed.
 
 **What you keep, and where.** Everything is in `/opt/lijox-data` (the `/data` mount): the LNURL-pay name registry (`lnurlp-registry.json`), web-push subscriptions, the kits (`kits/`), the push-key locks, the NWC registry and held events (`nwc/`), the lease state and log, the PL ledger (`pl-events.ndjson`, `pl-daily.json`), the JIT counters and guard, the phones' uploaded tapes (`tapes/`), your console notes. It is per instance, never in git, and worth a nightly copy. Your `.env` is the other file to keep (mode 600; it holds the macaroon hex and the console secret). LND's own `channel.backup` is what saves channel funds if the box dies — copy it off the box on every change; the registry offers an off-site slot for it (`PUT /lsp-backup`, encrypted by LND under your seed).
 
-**What wallets learn about you.** Everything in your registry record: your name, node pubkey, the three addresses of each door and its reach, fees, channel limits, which modules you offer (kits, push, NWC, filter server, Mix pools). And, when they use your chain bridge, your node's view of the chain.
+**What wallets learn about you.** Everything in your registry record: your name, node pubkey, the addresses of each way in and its reach, fees, channel limits, your terms, which modules you offer (kits, push, NWC, filter server, Mix pools), and what the other providers measured of your uptime. And, when they use your chain bridge, your node's view of the chain.
 
 **What the registry learns.** Your signed record and when you last re-registered. Nothing about your wallets.
 
-**What Cloudflare learns (door one).** The plaintext of the wallet API calls that pass through the tunnel, and client addresses. Not the Lightning traffic.
+**What Cloudflare learns (the tunnel).** The plaintext of the wallet API calls that pass through the tunnel, and client addresses. Not the Lightning traffic.
 
-**What the rented server learns (door two).** The TLS names asked for, client addresses, byte counts, that a Lightning node is behind it. Not the content.
+**What the rented server learns (the direct way in).** The TLS names asked for, client addresses, byte counts, that a Lightning node is behind it. Not the content.
 
-**What is yours to set.** `FEE_PPM`, the open-fee knobs, the channel sizes, the on-chain reserve, which modules are on, which doors are registered. LIJOX has no membership and asks no permission; wallets choose by fees and behaviour.
-
----
-
-## Sources read for §2 (2026-10-19)
-
-- StartOS 0.4.0 release: github.com/Start9Labs/start-technologies, release `start-os/v0.4.0` ("LXC container runtime — replacing Docker/Podman"); the 0.4.0.1 follow-up; Start9's announcement on X, 2026-07-30; linuxstory.org/startos-0-4-0-released/ (2026-07-27).
-- docs.start9.com/start-os/0.4.0.x/service-containers.html — "StartOS does not use Docker or Podman; standard container tooling will not work"; `start-cli package attach`; `lxc-attach`; `/media/startos/data/package-data/volumes/<PACKAGE>/data/<VOLUME>`.
-- docs.start9.com/start-os/0.4.0.x/ssh.html — System → SSH → Add Key; user `start9`.
-- docs.start9.com/start-os/0.4.0.x/cli-reference.html — `start-cli package host binding list`, `package stats`, `package attach`.
-- docs.start9.com/start-os/0.4.0.x/architecture.html — "Every service on StartOS runs inside its own isolated LXC container"; `startd` / `start-cli` on the host.
-- docs.start9.com/packaging/0.4.0.x/service-to-service.html — one bridge `lxcbr0`, the OS at `10.0.3.1`, "that external port is not guaranteed and can only be read at runtime", `<package-id>.startos` deprecated.
-- docs.start9.com/start-os/0.4.0.x/update-040.html — 0.3.5.1 is the step before 0.4.0; no 0.3.6.
-- docs.start9.com/start-os/0.4.0.x/faq.html — a host change: "after a StartOS update, check that it is still present and re-create it if needed".
-- docs.start9.com/0.3.5.x/user-manual/container-access — 0.3.5.x: `sudo podman exec -it SERVICE-NAME COMMAND`.
-- github.com/Start9Labs/lnd-startos README — the `main` volume at `/root/.lnd`; REST 8080 / gRPC 10009 / peer 9735; gRPC not TLS-rewrapped.
-- community.start9.com thread 311 (2023) — the 0.3.x host path `/embassy-data/package-data/volumes/lnd/data/main/public/admin.macaroon`.
-- community.start9.com thread 5281 (2026-06-23) — a dependent package on 0.4.0-beta.9 reading `/mnt/lnd/tls.cert` and `/mnt/lnd/data/chain/bitcoin/mainnet/admin.macaroon`; LND package 0.20.1-beta.
-- community.start9.com thread 4062 (2025-09-12) — 0.4.0-alpha.10 "has replaced Podman"; "native linux containers … via start-cli".
-- docs.lightning.engineering lnd.conf reference — `protocol.zero-conf`, `protocol.option-scid-alias`, `maxpendingchannels` (default 1), `restlisten`, `rpclisten`.
+**What is yours to set.** `FEE_PPM`, the open-fee knobs, the channel sizes, the on-chain reserve, which modules are on, which ways in are registered. LIJOX has no membership and asks no permission; wallets choose by fees and behaviour.

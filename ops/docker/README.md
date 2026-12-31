@@ -1,24 +1,36 @@
 # LIJOX adapter in Docker — the kit
 
+Kit of 2026-12-31 · LIJOX Adapter 0.163.0
+
 Three files: `Dockerfile` (the image), `docker-compose.yml` (how it runs), `env.example` (the settings). For a
 box that already runs LND and Docker: a plain Linux node, an Umbrel, a RaspiBlitz. The full operator walk-through,
 step by step with every command, is `docs/operator-docker-runbook.md`; this page is the short form.
 
-**StartOS (Start9):** this kit does not run on a StartOS box as it stands. StartOS 0.4 runs no Docker and no
-Podman ("StartOS does not use Docker or Podman; standard container tooling will not work" — Start9's own docs,
-`docs.start9.com/start-os/0.4.0.x/service-containers.html`, read 2026-10-19); the clean path there is the StartOS
-package (s9pk), which is being built separately. The runbook's §2 says what a Start9 operator can do today.
+**StartOS (Start9):** this kit does not run on a StartOS box. StartOS runs no Docker and no Podman ("StartOS does
+not use Docker or Podman; standard container tooling will not work" — Start9's own docs,
+`docs.start9.com/start-os/0.4.0.x/service-containers.html`). A Start9 uses the StartOS packages: the cards are in
+https://github.com/dav1dpgit/lijox-adapter-startos under `docs/cards/`.
 
-**Sandbox note:** the kit was written and checked where no Docker daemon runs — `node --check` on the runtime files,
-`docker compose config` on the compose file, `npm ci --omit=dev --ignore-scripts` with the repository's lock file,
-and the Dockerfile's `COPY` list read against the repository's file list. The image has NOT been built or run. The
-first operator who builds it is the first build; the runbook says what to look for.
+**What has been run, and what has not.** Run (2026-12-31): the files the Dockerfile copies, put into an empty
+folder with `npm ci --omit=dev --ignore-scripts`, start the adapter as far as its first check, LND's certificate (every
+file it needs is found); `docker compose config` reads the compose file. NOT run: a `docker build` of the image and a
+container from it — where the kit was checked, Docker Hub cannot be reached for the base image. The first operator
+who builds it is the first build; the runbook says what to look for.
+
+**The kit in the tags up to v0.163.0 does not start.** The Dockerfile names the adapter's files one by one. Its
+list had stood at 0.110.0's 27 files while the adapter grew to 59, so an image built from any tag from v0.119.3 (at
+the latest) to v0.163.0 stops at start with "Cannot find module". The list is whole again on the main branch, and
+`docker-kit.test.js` (run with every other test at each release) now fails when the adapter needs a file the list
+does not have. For v0.163.0, take this folder from main after checking out the tag (runbook §4a):
+
+    git checkout origin/main -- ops/docker
 
 ## What the image is
 
 - `node:22-bookworm-slim` — Node.js 22, the engine the adapter is developed on (README: "Node.js 20 or newer").
-- The adapter's runtime files only: `lij-adapter.js`, the 26 modules it requires, the five `.proto` files,
-  `package.json` and `package-lock.json`. No tests, no `build_*.py`, no docs, no `.env`, no secrets of any kind.
+- The adapter's runtime files only: `lij-adapter.js`, every module it requires (58 at 0.163.0), the five `.proto`
+  files, the `/recover` page, `package.json` and `package-lock.json`. No tests, no `build_*.py`, no docs, no `.env`,
+  no secrets of any kind.
 - `npm ci --omit=dev --ignore-scripts`. The lock file is pinned at package version 0.53.0 by convention; its
   dependency ranges equal `package.json`'s, so `npm ci` accepts it. `--ignore-scripts` skips the two native-build
   steps: `secp256k1` (a prebuilt linux-x64 binary is in the tarball; arm64 falls back to the JavaScript
@@ -33,7 +45,7 @@ first operator who builds it is the first build; the runbook says what to look f
 
 From the repository root, at a release tag, after the hash check (next section):
 
-    docker build -f ops/docker/Dockerfile -t lijox-adapter:v0.110.0 .
+    docker build -f ops/docker/Dockerfile -t lijox-adapter:v0.163.0 .
 
 The tag in the image name is the adapter's tag. `docker-compose.yml` names the same tag in `image:` — change both
 together on an update.
@@ -63,11 +75,12 @@ Every release row names the files that changed and their sha256; a file the row 
 the last row that named it. Before building, at the checked-out tag:
 
     git fetch --tags
-    git checkout v0.110.0
-    sha256sum lij-adapter.js tatara.js tatara-list.js tatara-host.js tatara-nostr.js nip04.js config.env.example package.json
+    git checkout v0.163.0
+    sha256sum lij-adapter.js uptime-watch.js
 
-Compare each line with the row for the tag in `RELEASES.md` (the row is also the changelog). A mismatch = do not
-build. The image carries exactly those files, so the check on the checkout is the check on the image.
+Compare each line with the row for the tag in `RELEASES.md` (the row is also the changelog; those two are the files
+the row 0.163.0 names). A mismatch = do not build. The image carries the checkout's files, so the check on the
+checkout is the check on the image.
 
 ## Update
 
@@ -90,7 +103,10 @@ The boot banner must show the new version. Never run from `main`.
 - **Restart on unhealthy.** Docker restarts a crashed container (`restart: unless-stopped`) but not one whose
   `HEALTHCHECK` fails. The systemd unit's watchdog does that job on a systemd install; under Docker, if you want it,
   run `willfarrell/autoheal` beside the adapter with `AUTOHEAL_CONTAINER_LABEL=all` — or watch `docker compose ps`.
-- **The lease and recover-close** shell out to `lncli` (`LEASE_LNCLI`); there is no `lncli` in this image. Runbook §9.
+- **The lease and recover-close** call `lncli` (`LEASE_LNCLI`); there is no `lncli` in this image, so neither works
+  under Docker yet. Runbook §9.
+- **The key.** `python3 ops/rebake.py bake-permissions-nodelegate.json ops/docker/.env` bakes the adapter's own key
+  (42 rights) and writes it into `.env`. Runbook §4f.
 - **Logs** go to Docker's json-file driver, capped at 10 × 20 MB in the compose file. `docker compose logs` reads them;
   there is no journald entry for the adapter on a Docker install.
 - **Nothing in this folder is operator-specific.** Every value in `env.example` is an example.

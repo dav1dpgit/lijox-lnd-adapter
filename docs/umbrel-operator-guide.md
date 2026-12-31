@@ -3,21 +3,31 @@
 Makes your Umbrel's LND a LIJOX Lightning service provider: wallets that speak the LIJOX standard (LiJ and others)
 open channels with it, receive while offline, and keep their Black start kits with it.
 
-**Status: third release, 2026-12-03.**
+Guide of 2026-12-31 · LIJOX Adapter 0.163.0 · LND (Terminus) 0.21.8, third build
 
-- **Run:** a Raspberry Pi Umbrel. It took LND (Terminus) 0.21.6 on 2026-11-11 and the 0.21.8 image below on
-  2026-11-12, and has served LiJ wallets on it since, with the adapter's releases since then: wallets receive into new
-  channels there (private, static remote key, zero-conf) and pay out over them.
+**Status: fourth release, 2026-12-31.** New in it: the adapter's install and update as commands in full, for
+0.163.0; what is on or off by itself since 0.155.0; the three service lines for NWC as commands; what to do when
+the Lightning app updates itself; LND 0.22.
+
+- **Run:** a Raspberry Pi Umbrel. It took LND (Terminus) 0.21.6 on 2026-11-11 and the 0.21.8 image on 2026-11-12
+  (its third build on 2026-12-12), and has served LiJ wallets on it since, with the adapter's releases since then,
+  0.163.0 today: wallets receive into new channels there (private, static remote key, zero-conf) and pay out over
+  them.
 - **Not yet run:** an Umbrel Home or another PC (the image is built for both machine types). The swap starting from
   the Lightning app's own LND 0.21.8 (ours started from 0.21.6). A first adapter install by exactly these steps (ours
   was installed earlier and updated in place). The direct way in on an Umbrel — our Pi's way in is a Cloudflare tunnel.
+  The three service lines for NWC on an Umbrel (not run there; they run on the author's other node).
 
 ## Before you start
 
-1. **LND (Terminus)**, not the Lightning app's stock LND. It is LND 0.21.8 with one patch that opens the channels
-   LIJOX wallets ask for (zero-conf, no anchors): [the patch, 62 lines](https://github.com/dav1dpgit/lnd/commit/cf8f0d2cbdf380e038f180aa9adb5c4377f95f83).
-   It keeps your data and your channels. Your Lightning app must be on LND 0.21.8 first — the App Store's version
-   today. It is the same LND version as the app's own, and going back is one file copy.
+1. **LND (Terminus)**, not the Lightning app's stock LND. It is LND 0.21.8 with three small patches. The first opens
+   the channels LIJOX wallets ask for (zero-conf, no anchors): [the patch, 62 lines](https://github.com/dav1dpgit/lnd/commit/cf8f0d2cbdf380e038f180aa9adb5c4377f95f83).
+   The other two are named under "Updates". It keeps your data and your channels. Your Lightning app must be on LND
+   0.21.8 first — the App Store's version on 2026-12-31 (Lightning Node 0.21.8-beta-patch.1). It is the same LND
+   version as the app's own, and going back is one file copy.
+   **LND (Terminus) exists for LND 0.21.8 only.** LND 0.22 no longer opens this channel type, and the patches do not
+   apply to it. When the App Store offers a Lightning app with a higher LND, do not take it: LND's data does not go
+   back to a lower version, and a node on LND 0.22 cannot serve LiJ wallets today.
 2. **Bitcoin on-chain in LND's wallet**, plus public channels with room to send out. The adapter opens a wallet's
    channel from that on-chain balance, and opens none while the confirmed balance is under 2,000,000 sats (yours to
    change: `JIT_MIN_ONCHAIN_RESERVE_SATS`).
@@ -90,8 +100,36 @@ The repository's [README](../README.md) has the general install. On an Umbrel, d
 ```
 git clone https://github.com/dav1dpgit/lijox-lnd-adapter ~/lij-adapter
 ```
-   Then, in `~/lij-adapter`, the rest of that step: the newest tag, the hash check, `npm ci`.
+```
+git -C ~/lij-adapter fetch --tags
+```
+```
+git -C ~/lij-adapter checkout v0.163.0
+```
+```
+git -C ~/lij-adapter rev-parse --short HEAD
+```
+   It prints the id of the commit the tag names. GitHub's list of tags for the repository shows the same id beside
+   `v0.163.0`.
+```
+cd ~/lij-adapter && sha256sum lij-adapter.js uptime-watch.js
+```
+   Open `~/lij-adapter/RELEASES.md`, find the row `0.163.0`, and compare both hashes: they are the two files that
+   row names. A file a row does not name keeps the hash of the last row that named it. One mismatch: stop and ask.
+```
+cd ~/lij-adapter && npm ci
+```
 2. **The settings** — README step 3: copy `config.env.example` to `.env`, mode 600, and fill the six required values.
+```
+cp -n ~/lij-adapter/config.env.example ~/lij-adapter/.env
+```
+```
+chmod 600 ~/lij-adapter/.env
+```
+```
+nano ~/lij-adapter/.env
+```
+   (`cp -n` never writes over a `.env` that is already there. A warning about `-n` on a newer system changes nothing.)
    `NODE_HOST` is the part after `@` in the `uris` of `lncli getinfo`; `WS_ALLOWED_ORIGINS` is
    `https://lightninginajar.xyz`. Leave the example's own `#LIJ_ADAPTER_MACAROON_HEX=` line as it is. Then add these
    lines at the end of `.env` — they differ from the example on an Umbrel:
@@ -189,11 +227,27 @@ curl -s https://lij-worker.dp-a95.workers.dev/lsps | python3 -m json.tool | grep
 5. In the Lightning app's Advanced settings, set "max pending channels per peer" to 10. A wallet that moves its
    balance to you opens a channel to your node. LND takes one such channel at a time from each wallet unless this
    number says more.
+6. Read "What is on or off by itself" below: merges and the providers' check are on from the first start.
 
 ## Updates
 
 - **Do not update the Lightning app until LND (Terminus) for that version is published.** The app's update puts stock
   LND back — nothing is lost, and LiJ wallets stop taking new channels until you do steps 2–6 again with the new image.
+- **An update of the Lightning app that keeps LND 0.21.8** may be taken. By the App Store's page (read 2026-12-31)
+  its newest, 0.21.8-beta-patch.1 of 2026-12-10, still ships LND 0.21.8. After it, do "Install LND (Terminus)"
+  again from step 1, with these two commands in place of steps 4 and 6, so the first backup is not written over (the
+  newest backup is then the way back to stock LND):
+```
+sudo cp -p ~/umbrel/app-data/lightning/docker-compose.yml ~/umbrel/app-data/lightning/docker-compose.yml.bak-stock-$(date +%F)
+```
+```
+diff ~/umbrel/app-data/lightning/docker-compose.yml.bak-stock-$(date +%F) ~/umbrel/app-data/lightning/docker-compose.yml
+```
+  Skip step 7 if this still prints the two lines:
+```
+grep -n "zero-conf\|scid-alias" ~/umbrel/app-data/lightning/data/lnd/lnd.conf
+```
+- **LND 0.22 or higher:** do not take it (see "Before you start", 1).
 - **A newer build of LND (Terminus) for the same LND version.** This page names the newest: the third build of
   0.21.8. The second build hands the two async payments messages to the offers helper; the third forwards a payment
   held for a closed payee when it is let go while the paying wallet is closed (the README's "Paying — the hold" needs
@@ -204,9 +258,34 @@ curl -s https://lij-worker.dp-a95.workers.dev/lsps | python3 -m json.tool | grep
 ```
 sudo sed -i 's|ghcr.io/dav1dpgit/lnd-terminus:v0.21.8-beta[-0-9]*@sha256:[0-9a-f]*|ghcr.io/dav1dpgit/lnd-terminus:v0.21.8-beta-3@sha256:eb4872adff94b2078347cea6bd73a7df9dc278ec318c6a3b25ba60e1ba558208|' ~/umbrel/app-data/lightning/docker-compose.yml
 ```
-- **The adapter:** in `~/lij-adapter`, the README's update note (step 8) — fetch the tags, check out the new tag,
-  compare the hashes with its row in `RELEASES.md` — then `sudo systemctl restart lijox-adapter`. The journal's
-  banner names the version.
+- **The adapter, to 0.163.0.** Your `.env` and the data files beside the code are not touched: git does not track
+  them. Read the rows of `RELEASES.md` between your version and the new one first — they are the changelog.
+```
+cp -p ~/lij-adapter/.env ~/lij-adapter/.env.bak-$(date +%F)
+```
+```
+git -C ~/lij-adapter fetch --tags
+```
+```
+git -C ~/lij-adapter checkout v0.163.0
+```
+```
+git -C ~/lij-adapter rev-parse --short HEAD
+```
+```
+cd ~/lij-adapter && sha256sum lij-adapter.js uptime-watch.js
+```
+  Compare with the row `0.163.0` in `~/lij-adapter/RELEASES.md`. If you skip releases, do the same for the files each
+  row between names: a file a row does not name keeps the hash of the last row that named it. One mismatch: stop.
+```
+sudo systemctl restart lijox-adapter
+```
+```
+sudo journalctl -u lijox-adapter -n 150 --no-pager
+```
+  The journal says `[Doctor] all checks passed.` and the banner reads `LIJOX Adapter v0.163.0`. A key baked at 0.147.1
+  or later (42 rights) is today's key: no release up to 0.163.0 adds a right. A later release: the same commands with its tag and the
+  files its row names.
 - **After an umbrelOS update,** check the adapter still runs: `systemctl status lijox-adapter`. The service file
   lives outside your home folder; if the update removed it, do step 6 of "Install the adapter" again. We have not yet
   been through an umbrelOS update with the adapter installed.
@@ -217,8 +296,60 @@ sudo sed -i 's|ghcr.io/dav1dpgit/lnd-terminus:v0.21.8-beta[-0-9]*@sha256:[0-9a-f
 Only if you turned NWC on (`NWC_ENABLED=true`). The adapter then offers to answer a wallet's zap requests "paid" at
 once for the wallet users who choose it, and for that holds their NWC keys in its memory only — it never pays. It
 offers this only when its unit carries three lines that keep its memory off the disk (`LimitCORE=0`,
-`MemorySwapMax=0`, `CoredumpFilter=0`); the release's ride gives them as a drop-in file. After a restart the journal
-says `[NWC] answers at once: on`, or `off (<which check>)`. `NWC_INSTANT=false` in the adapter's `.env` turns it off.
+`MemorySwapMax=0`, `CoredumpFilter=0`). Without them nothing else changes: the journal says
+`[NWC] answers at once: off (<which check>)`. `NWC_INSTANT=false` in the adapter's `.env` turns it off.
+
+To add the three lines (a new file beside the unit; the unit itself is not changed):
+```
+sudo mkdir -p /etc/systemd/system/lijox-adapter.service.d
+```
+```
+printf '%s\n' '[Service]' 'LimitCORE=0' 'MemorySwapMax=0' 'CoredumpFilter=0' | sudo tee /etc/systemd/system/lijox-adapter.service.d/nwc-memory.conf
+```
+```
+sudo systemctl daemon-reload
+```
+```
+sudo systemctl restart lijox-adapter
+```
+```
+sudo journalctl -u lijox-adapter -n 150 --no-pager
+```
+The journal then says `[NWC] answers at once: on`. On a Raspberry Pi that is short of memory, think first:
+`MemorySwapMax=0` keeps all of the adapter's memory out of swap. To take the lines away again, delete that one file,
+then `daemon-reload` and restart.
+
+## What is on or off by itself (since 0.155.0)
+
+Nothing to do unless you want one changed. Each is a line you add at the end of `~/lij-adapter/.env`, then
+`sudo systemctl restart lijox-adapter`. The README has a paragraph on each.
+
+1. **Merge a wallet's channels into one (0.159.0).** ON. A wallet with two or more channels with you can make them
+   into one. The wallet pays you out of the channels that will close. You pay the same amount, less the fee, back to
+   it on the same payment hash, through the one channel that stays. The wallet then closes the others. You collect
+   only once the wallet has taken your payment: neither side can end with both. Off: `MERGE_ENABLED=false`.
+2. **A merge may open a new channel.** ON. When none of the wallet's channels has the room, you open one new channel
+   for the merge. Off: `MERGE_NEW_CHANNEL=false`.
+3. **Merge fee.** Zero unless you set `MERGE_FEE_SATS`. The wallet also pays the mining fee of each close of a channel
+   you opened and, for a new channel, your listed opening fee.
+4. **Pay a recipient whole for a wallet (0.157.0).** OFF. Some recipients take a Lightning payment only in one piece.
+   When a wallet's payment would have to go in shards, you pay the recipient in one piece, and the wallet pays you the
+   amount plus the route's fee and your own routing fee, on the same payment hash. You can collect only by paying the
+   recipient. On: `WHOLE_ENABLED=true`.
+5. **Providers check each other (0.163.0).** ON once you are in the registry. Every 10 minutes your box asks every
+   other provider on the registry's list two things: does its web address answer, and does its Lightning address take
+   a connection. It keeps a count per provider per day for 30 days and publishes the counts, signed with your node's
+   key, at `/v1/uptime-report` on your API name. A wallet shows the sum of what the providers saw as each provider's
+   uptime. Your own word about yourself is never used. Off: `UPTIME_WATCH=0` — you then measure nobody; the others
+   still measure you.
+6. **Your terms are on your registry record (0.161.0)**, read from the settings that are enforced: the fee to open a
+   channel, the smallest channel, the days of silence before a channel is closed. Nothing to set.
+7. **The lease, if you turned it on, is 180 days** unless you set `LEASE_DAYS` (it was 60 before 0.154.0).
+8. **Wallets paid by a BOLT 12 offer while closed (0.150.0).** OFF. It needs a second small program beside the
+   adapter, the offers helper (the repository `lijox-lnd-offers`, its `docs/setup.md`), and `OFFERS_ON=1`. Not yet
+   run on an Umbrel.
+
+Off stops new ones only: a merge or a whole payment under way runs to its end.
 
 ## Stay online
 

@@ -4,6 +4,13 @@
 
 The standard the adapter implements is at [dav1dpgit/LIJOX](https://github.com/dav1dpgit/LIJOX); the wallet at [dav1dpgit/lightninginajar](https://github.com/dav1dpgit/lightninginajar).
 
+**The provider's guide for your box** (install and update, each command in full; each guide's first lines say its date, the adapter version it is for, and what has been run):
+
+- **Start9:** the two cards, New install and Update, in [dav1dpgit/lijox-adapter-startos](https://github.com/dav1dpgit/lijox-adapter-startos), `docs/cards/`.
+- **Umbrel:** [docs/umbrel-operator-guide.md](docs/umbrel-operator-guide.md).
+- **Any LND node** (plain Linux, systemd): [docs/adapter-standalone-setup.md](docs/adapter-standalone-setup.md).
+- **Docker:** [docs/operator-docker-runbook.md](docs/operator-docker-runbook.md), with the kit in `ops/docker/`.
+
 LiJ wallets are self-sovereign, multi-LSP-agnostic wallets built on
 the LIJOX standard. The LIJOX standard is the open tooling that
 separates wallets from operators' services — no wallet is captive to
@@ -48,12 +55,16 @@ WHAT YOU NEED BEFORE STARTING
   remote key — LSPS2_COMMITMENT_TYPE=STATIC_REMOTE_KEY), because a
   LiJ wallet's 12 words alone recover such a channel and the wallet
   refuses an anchors channel from its own provider. Stock LND opens
-  zero-conf channels only with anchors. LND (Terminus) is LND with
-  one 62-line patch:
+  zero-conf channels only with anchors. LND (Terminus) is LND 0.21.8
+  with three small patches; the first, 62 lines, adds that channel
+  type:
   https://github.com/dav1dpgit/lnd/commit/cf8f0d2cbdf380e038f180aa9adb5c4377f95f83
-  It ships as a Docker image (docs/umbrel-operator-guide.md) and a
-  StartOS package; docs/operator-docker-runbook.md §1a has the
-  other routes.
+  It exists for LND 0.21.8 only (LND 0.22 no longer opens this
+  channel type). It ships as a Docker image
+  (docs/umbrel-operator-guide.md), a StartOS package, and ready-built
+  programs for a plain Linux node (docs/adapter-standalone-setup.md
+  §1); docs/operator-docker-runbook.md §1a lists the way to it for
+  each box.
 - A Linux box (the node's own machine is fine). Node.js 20 or newer
   (developed on 22).
 - Two public HTTPS/WSS hostnames you control, fronted however you
