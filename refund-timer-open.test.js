@@ -16,7 +16,8 @@ const ok = (m) => console.log('  ok · ' + m);
 const check = (cond, m, extra) => { if (!cond) { fails++; console.log('FAIL · ' + m + (extra ? ' — ' + extra : '')); } else ok(m); };
 const lift = (re, name) => { const m = src.match(re); if (!m) { fails++; console.log('FAIL · cannot find ' + name + ' in lij-adapter.js'); return ''; } return m[0]; };
 
-const RULE = lift(/\/\/ ── the arrived-amount rule \(0\.130\.1\)[\s\S]*?\/\/ ── end of the arrived-amount rule/, 'the rule block');
+const RULE = lift(/\/\/ ── the arrived-amount rule \(0\.130\.1\)[\s\S]*?\/\/ ── end of the arrived-amount rule/, 'the rule block')
+  + '\n' + lift(/\/\/ ── the own-payment end rule \(0\.163\.2[\s\S]*?\/\/ ── end of the own-payment end rule/, 'the own-payment end rule block');   // 0.163.2: the opening and the replay ask the own-payment end rule too
 const WRA = lift(/function walletRecentlyActive\(pubkeyHex, withinMs\) \{[\s\S]*?\n\}\n/, 'walletRecentlyActive');
 const LOOK = lift(/function jitLookAtOnceWindowMs\(\) \{[\s\S]*?\/\/ ── end of the look at once/, 'the look-at-once block');
 const CAP = lift(/function clientHoldCapMs\(pk\) \{[\s\S]*?\n\}\n/, 'clientHoldCapMs');
@@ -113,7 +114,7 @@ function world(o) {
   w.api = new Function(...names, body)(...vals);
   return w;
 }
-const REQ = (n) => ({ incoming_circuit_key: ck(n || 1), incoming_amount_msat: sat(72272), outgoing_amount_msat: sat(72200), outgoing_expiry: '900100', auto_fail_height: '900090', custom_records: {} });
+const REQ = (n) => ({ incoming_circuit_key: ck(n || 1), incoming_amount_msat: sat(72272), outgoing_amount_msat: sat(72200), outgoing_expiry: '900050', auto_fail_height: '900090', custom_records: {} });
 const PROMISE = () => ({ client_pubkey: WALLET, payment_size_msat: sat(50400), fee_msat: sat(21800), mode: 'fixed', payment_secret: Buffer.alloc(32, 3), total_amt_msat: sat(50400) });
 const actions = (w) => w.writes.map((x) => x.action + '@' + x.at).join(', ') || '(nothing)';
 // a payment arrives for a wallet whose link is up: the handler's second parking, as written
@@ -124,10 +125,10 @@ async function arrive(w) {
 }
 // a payment parked for a wallet that has a channel and is away (the handler's forward hold, its record and its timer)
 function parkForward(w) {
-  const rec = { kind: 'forward', incoming_circuit_key: ck(1), client_pubkey: WALLET, outgoing_scid_hex: 'aabb', outgoing_amount_msat: sat(1000), incoming_amount_msat: sat(1001), outgoing_expiry: '900100',
-    auto_fail_height: 900090, htlc_received_at: w.c.Date.now(), promise_ref: null, custom_records: {} };
+  const rec = { kind: 'forward', incoming_circuit_key: ck(1), client_pubkey: WALLET, outgoing_scid_hex: 'aabb', outgoing_amount_msat: sat(1000), incoming_amount_msat: sat(1001), outgoing_expiry: '900050',
+    auto_fail_height: 900205, htlc_received_at: w.c.Date.now(), promise_ref: null, custom_records: {} };   // 0.163.2: what an honest payment has left at its arrival (it stood at 900090: the adapter's own payment, tip + 80, would end 10 blocks below it — the own-payment end rule does not pay that)
   w.api.holdEntryAppend(H1, rec);
-  w.api.scheduleHtlcWatchdog(H1, 900090, w.api.clientHoldCapMs(WALLET));
+  w.api.scheduleHtlcWatchdog(H1, 900205, w.api.clientHoldCapMs(WALLET));
   w.secrets.set(H1, { payment_secret: '11'.repeat(32) });
   return rec;
 }
@@ -343,7 +344,7 @@ async function partD() {
 
   // D13 an invoice without an amount, the wallet away
   const varPromise = () => { const m = new Map(); m.set('900000:1', { incoming_circuit_key: ck(1), msat: 500000000n, in_msat: 500000000n }); m.set('900000:2', { incoming_circuit_key: ck(2), msat: 500000000n, in_msat: 500000000n });
-    return { mode: 'variable', client_pubkey: WALLET, _shards: m, _shard_sum_msat: 1000000000n, _var_min_expiry: 900100, _var_min_autofail: 900090 }; };
+    return { mode: 'variable', client_pubkey: WALLET, _shards: m, _shard_sum_msat: 1000000000n, _var_min_expiry: 900050, _var_min_autofail: 900090 }; };
   w = world({ holdMs: 0, peer: false });
   await ended(w.api.flushVariable(varPromise(), 'aabb', H1)); await w.c.advance(1000);
   check(w.writes.length === 2 && w.writes.every((x) => x.action === 'FAIL') && !w.pending.has(H1) && w.c.pendingTimers() === 0 && w.logs.some((l) => /receiver offline and hold unavailable \(enabled=true, wallet dial=0s/.test(l)), 'D13 an invoice without an amount, the wallet away, Payment holding OFF: every part is failed back at once — before 0.152.2 it was held for this provider\'s own limit', actions(w));

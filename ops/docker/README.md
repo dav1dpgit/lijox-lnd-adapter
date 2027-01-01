@@ -1,6 +1,6 @@
 # LIJOX adapter in Docker — the kit
 
-Kit of 2026-12-31 · LIJOX Adapter 0.163.1
+Kit of 2026-12-31 · LIJOX Adapter 0.163.2
 
 Three files: `Dockerfile` (the image), `docker-compose.yml` (how it runs), `env.example` (the settings). For a
 box that already runs LND and Docker: a plain Linux node, an Umbrel, a RaspiBlitz. The full operator walk-through,
@@ -28,7 +28,7 @@ does not have. For v0.163.0, take this folder from main after checking out the t
 ## What the image is
 
 - `node:22-bookworm-slim` — Node.js 22, the engine the adapter is developed on (README: "Node.js 20 or newer").
-- The adapter's runtime files only: `lij-adapter.js`, every module it requires (58 at 0.163.1), the five `.proto`
+- The adapter's runtime files only: `lij-adapter.js`, every module it requires (58 at 0.163.2), the five `.proto`
   files, the `/recover` page, `package.json` and `package-lock.json`. No tests, no `build_*.py`, no docs, no `.env`,
   no secrets of any kind.
 - `npm ci --omit=dev --ignore-scripts`. The lock file is pinned at package version 0.53.0 by convention; its
@@ -45,7 +45,7 @@ does not have. For v0.163.0, take this folder from main after checking out the t
 
 From the repository root, at a release tag, after the hash check (next section):
 
-    docker build -f ops/docker/Dockerfile -t lijox-adapter:v0.163.1 .
+    docker build -f ops/docker/Dockerfile -t lijox-adapter:v0.163.2 .
 
 The tag in the image name is the adapter's tag. `docker-compose.yml` names the same tag in `image:` — change both
 together on an update.
@@ -75,11 +75,11 @@ Every release row names the files that changed and their sha256; a file the row 
 the last row that named it. Before building, at the checked-out tag:
 
     git fetch --tags
-    git checkout v0.163.1
+    git checkout v0.163.2
     sha256sum lij-adapter.js push.js
 
 Compare each line with the row for the tag in `RELEASES.md` (the row is also the changelog; those two are the files
-the row 0.163.1 names). A mismatch = do not build. The image carries the checkout's files, so the check on the
+the row 0.163.2 names). A mismatch = do not build. The image carries the checkout's files, so the check on the
 checkout is the check on the image.
 
 ## Update

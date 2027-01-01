@@ -15,7 +15,8 @@ const ok = (m) => console.log('  ok · ' + m);
 const check = (cond, m, extra) => { if (!cond) { fails++; console.log('FAIL · ' + m + (extra ? ' — ' + extra : '')); } else ok(m); };
 const lift = (re, name) => { const m = src.match(re); if (!m) { fails++; console.log('FAIL · cannot find ' + name + ' in lij-adapter.js'); return ''; } return m[0]; };
 
-const RULE = lift(/\/\/ ── the arrived-amount rule \(0\.130\.1\)[\s\S]*?\/\/ ── end of the arrived-amount rule/, 'the rule block');
+const RULE = lift(/\/\/ ── the arrived-amount rule \(0\.130\.1\)[\s\S]*?\/\/ ── end of the arrived-amount rule/, 'the rule block')
+  + '\n' + lift(/\/\/ ── the own-payment end rule \(0\.163\.2[\s\S]*?\/\/ ── end of the own-payment end rule/, 'the own-payment end rule block');   // 0.163.2: the opening and the replay ask the own-payment end rule too
 const WRA = lift(/function walletRecentlyActive\(pubkeyHex, withinMs\) \{[\s\S]*?\n\}\n/, 'walletRecentlyActive');
 const LOOK = lift(/function jitLookAtOnceWindowMs\(\) \{[\s\S]*?\/\/ ── end of the look at once/, 'the look-at-once block');
 const REPLAY = lift(/async function processPendingHtlcsForPubkey\(pubkeyHex, opts\) \{[\s\S]*?\n\}\n/, 'processPendingHtlcsForPubkey');
@@ -104,7 +105,7 @@ function replayWorld(o) {
 const parkJit = (w, hash, scid, client, n) => {
   w.pendingJitBuys.set(scid, { client_pubkey: client || WALLET, payment_size_msat: sat(50400), fee_msat: sat(21800), mode: 'fixed' });
   w.pending.set(hash, { client_pubkey: client || WALLET, promise_ref: scid, auto_fail_height: 900090, custom_records: {},
-    entries: [{ incoming_circuit_key: ck(n || 1), outgoing_amount_msat: sat(72200), incoming_amount_msat: sat(72272), outgoing_expiry: '900100', outgoing_scid_hex: scid }] });
+    entries: [{ incoming_circuit_key: ck(n || 1), outgoing_amount_msat: sat(72200), incoming_amount_msat: sat(72272), outgoing_expiry: '900050', outgoing_scid_hex: scid }] });
 };
 async function partC() {
   // C1 at once, the link up, heard 10 s ago
@@ -214,7 +215,7 @@ function openWorld(o) {
     {}, (x) => w.parked.push(x), (cp, why) => w.held.push(['abandon', cp, why]), (cp) => w.held.push(['paid', cp]), () => {});
   return w;
 }
-const REQ = () => ({ incoming_circuit_key: ck(1), incoming_amount_msat: sat(72272), outgoing_amount_msat: sat(72200), outgoing_expiry: '900100', auto_fail_height: '900090' });
+const REQ = () => ({ incoming_circuit_key: ck(1), incoming_amount_msat: sat(72272), outgoing_amount_msat: sat(72200), outgoing_expiry: '900050', auto_fail_height: '900090' });
 const PROMISE = () => ({ client_pubkey: WALLET, payment_size_msat: sat(50400), fee_msat: sat(21800), payment_secret: Buffer.alloc(32, 3), total_amt_msat: sat(50400) });
 async function partE() {
   // E1 the whole opening, nothing drops

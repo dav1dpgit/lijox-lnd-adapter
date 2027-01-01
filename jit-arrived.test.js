@@ -10,7 +10,8 @@ const ok = (m) => console.log('  ok · ' + m);
 const check = (cond, m, extra) => { if (!cond) { fails++; console.log('FAIL · ' + m + (extra ? ' — ' + extra : '')); } else ok(m); };
 const lift = (re, name) => { const m = src.match(re); if (!m) { fails++; console.log('FAIL · cannot find ' + name + ' in lij-adapter.js'); return ''; } return m[0]; };
 
-const RULE = lift(/\/\/ ── the arrived-amount rule \(0\.130\.1\)[\s\S]*?\/\/ ── end of the arrived-amount rule/, 'the rule block');
+const RULE = lift(/\/\/ ── the arrived-amount rule \(0\.130\.1\)[\s\S]*?\/\/ ── end of the arrived-amount rule/, 'the rule block')
+  + '\n' + lift(/\/\/ ── the own-payment end rule \(0\.163\.2[\s\S]*?\/\/ ── end of the own-payment end rule/, 'the own-payment end rule block');   // 0.163.2: the opening and the replay ask the own-payment end rule too
 const rule = new Function(RULE + '\n; return { htlcArrivedMsat, htlcAskedMsat, htlcArrivedShort, setArrivedShort, shardsArrivedMsat };')();
 const sat = (n) => String(BigInt(n) * 1000n);   // sats → msat, as LND sends it (a string)
 const ck = (n) => ({ chan_id: '900000', htlc_id: String(n) });
@@ -86,10 +87,10 @@ function partC() {
     RULE + '\n' + VAR + '\n; return handleVariableShard;')(w.SM, w.console, { lsps2: { min_shard_msat: '1000', htlc_safety_blocks: 6, variable_quiesce_ms: 1000 } }, 0, w.promiseByPaymentHash, w.resolvedHtlcHashes,
     async () => {}, w.htlcInterceptor, () => 1, () => {});
   let w = world(); let promise = { mode: 'variable' };
-  let r = mk(w)({ incoming_circuit_key: ck(1), incoming_amount_msat: sat(1000), outgoing_amount_msat: sat(1000000), outgoing_expiry: '900100', auto_fail_height: '900090' }, promise, 'aabb', 'cd'.repeat(32));
+  let r = mk(w)({ incoming_circuit_key: ck(1), incoming_amount_msat: sat(1000), outgoing_amount_msat: sat(1000000), outgoing_expiry: '900050', auto_fail_height: '900090' }, promise, 'aabb', 'cd'.repeat(32));
   check(r && r.action === 'FAIL' && r.failure_code === 15 && !promise._shards, 'C1 the variable path fails back a short part and records nothing', JSON.stringify(r));
   w = world(); promise = { mode: 'variable' };
-  r = mk(w)({ incoming_circuit_key: ck(2), incoming_amount_msat: sat(1000010), outgoing_amount_msat: sat(1000000), outgoing_expiry: '900100', auto_fail_height: '900090' }, promise, 'aabb', 'cd'.repeat(32));
+  r = mk(w)({ incoming_circuit_key: ck(2), incoming_amount_msat: sat(1000010), outgoing_amount_msat: sat(1000000), outgoing_expiry: '900050', auto_fail_height: '900090' }, promise, 'aabb', 'cd'.repeat(32));
   const sh = promise._shards && promise._shards.get('900000:2');
   check(r === null && sh && sh.msat === 1000000000n && sh.in_msat === 1000010000n && promise._shard_sum_msat === 1000000000n, 'C2 an honest part is held, and its record keeps what arrived beside what is asked');
   partE();
@@ -132,7 +133,7 @@ function partF() {
   const mk = (w) => new Function('SM', 'console', 'CONFIG', 'inFlightOpens', 'channelOpenFeeMsat', 'htlcInterceptor', 'promiseByPaymentHash', 'isPeerConnected', 'lndGet', 'OFFLINE_HOLD_ENABLED', 'OFFLINE_MIN_HEADROOM_BLOCKS', 'clientHoldCapMs',
     RULE + '\n' + FLUSH + '\n; return flushVariable;')(w.SM, w.console, { lsps2: { variable_ceiling_msat: sat(5000000) } }, w.inFlightOpens, () => 2000000n, w.htlcInterceptor, w.promiseByPaymentHash,
     async () => { w.reached.push('the peer check'); return false; }, async () => ({ block_height: 900000 }), false, 6, () => 180000);   // 0.152.2: the flush reads the wallet's own hold choice
-  const set = (parts) => { const m = new Map(); let sum = 0n; parts.forEach((p, i) => { m.set('900000:' + (i + 1), { incoming_circuit_key: ck(i + 1), msat: p.out, in_msat: p.in }); sum += p.out; }); return { mode: 'variable', client_pubkey: '02' + 'aa'.repeat(32), _shards: m, _shard_sum_msat: sum, _var_min_expiry: 900100, _var_min_autofail: 900090 }; };
+  const set = (parts) => { const m = new Map(); let sum = 0n; parts.forEach((p, i) => { m.set('900000:' + (i + 1), { incoming_circuit_key: ck(i + 1), msat: p.out, in_msat: p.in }); sum += p.out; }); return { mode: 'variable', client_pubkey: '02' + 'aa'.repeat(32), _shards: m, _shard_sum_msat: sum, _var_min_expiry: 900050, _var_min_autofail: 900090 }; };
   (async () => {
     let w = world(); let promise = set([{ out: 500000000n, in: 500000000n }, { out: 500000000n, in: 1000000n }]);
     await mk(w)(promise, 'aabb', 'ef'.repeat(32));

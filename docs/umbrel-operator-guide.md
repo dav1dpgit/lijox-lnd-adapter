@@ -3,7 +3,7 @@
 Makes your Umbrel's LND a LIJOX Lightning service provider: wallets that speak the LIJOX standard (LiJ and others)
 open channels with it, receive while offline, and keep their Black start kits with it.
 
-Guide of 2026-12-31 · LIJOX Adapter 0.163.1 · LND (Terminus) 0.21.8, third build
+Guide of 2026-12-31 · LIJOX Adapter 0.163.2 · LND (Terminus) 0.21.8, third build
 
 **Status: fourth release, 2026-12-31.** New in it: the adapter's install and update as commands in full, for
 0.163.0; what is on or off by itself since 0.155.0; the three service lines for NWC as commands; what to do when
@@ -104,17 +104,17 @@ git clone https://github.com/dav1dpgit/lijox-lnd-adapter ~/lij-adapter
 git -C ~/lij-adapter fetch --tags
 ```
 ```
-git -C ~/lij-adapter checkout v0.163.1
+git -C ~/lij-adapter checkout v0.163.2
 ```
 ```
 git -C ~/lij-adapter rev-parse --short HEAD
 ```
    It prints the id of the commit the tag names. GitHub's list of tags for the repository shows the same id beside
-   `v0.163.1`.
+   `v0.163.2`.
 ```
 cd ~/lij-adapter && sha256sum lij-adapter.js push.js
 ```
-   Open `~/lij-adapter/RELEASES.md`, find the row `0.163.1`, and compare both hashes: they are the two files that
+   Open `~/lij-adapter/RELEASES.md`, find the row `0.163.2`, and compare both hashes: they are the two files that
    row names. A file a row does not name keeps the hash of the last row that named it. One mismatch: stop and ask.
 ```
 cd ~/lij-adapter && npm ci
@@ -258,7 +258,7 @@ grep -n "zero-conf\|scid-alias" ~/umbrel/app-data/lightning/data/lnd/lnd.conf
 ```
 sudo sed -i 's|ghcr.io/dav1dpgit/lnd-terminus:v0.21.8-beta[-0-9]*@sha256:[0-9a-f]*|ghcr.io/dav1dpgit/lnd-terminus:v0.21.8-beta-3@sha256:eb4872adff94b2078347cea6bd73a7df9dc278ec318c6a3b25ba60e1ba558208|' ~/umbrel/app-data/lightning/docker-compose.yml
 ```
-- **The adapter, to 0.163.1.** Your `.env` and the data files beside the code are not touched: git does not track
+- **The adapter, to 0.163.2.** Your `.env` and the data files beside the code are not touched: git does not track
   them. Read the rows of `RELEASES.md` between your version and the new one first — they are the changelog.
 ```
 cp -p ~/lij-adapter/.env ~/lij-adapter/.env.bak-$(date +%F)
@@ -267,7 +267,7 @@ cp -p ~/lij-adapter/.env ~/lij-adapter/.env.bak-$(date +%F)
 git -C ~/lij-adapter fetch --tags
 ```
 ```
-git -C ~/lij-adapter checkout v0.163.1
+git -C ~/lij-adapter checkout v0.163.2
 ```
 ```
 git -C ~/lij-adapter rev-parse --short HEAD
@@ -275,7 +275,7 @@ git -C ~/lij-adapter rev-parse --short HEAD
 ```
 cd ~/lij-adapter && sha256sum lij-adapter.js push.js
 ```
-  Compare with the row `0.163.1` in `~/lij-adapter/RELEASES.md`. If you skip releases, do the same for the files each
+  Compare with the row `0.163.2` in `~/lij-adapter/RELEASES.md`. If you skip releases, do the same for the files each
   row between names: a file a row does not name keeps the hash of the last row that named it. One mismatch: stop.
 ```
 sudo systemctl restart lijox-adapter
@@ -283,8 +283,8 @@ sudo systemctl restart lijox-adapter
 ```
 sudo journalctl -u lijox-adapter -n 150 --no-pager
 ```
-  The journal says `[Doctor] all checks passed.` and the banner reads `LIJOX Adapter v0.163.1`. A key baked at 0.147.1
-  or later (42 rights) is today's key: no release up to 0.163.1 adds a right. A later release: the same commands with its tag and the
+  The journal says `[Doctor] all checks passed.` and the banner reads `LIJOX Adapter v0.163.2`. A key baked at 0.147.1
+  or later (42 rights) is today's key: no release up to 0.163.2 adds a right. A later release: the same commands with its tag and the
   files its row names.
 - **After an umbrelOS update,** check the adapter still runs: `systemctl status lijox-adapter`. The service file
   lives outside your home folder; if the update removed it, do step 6 of "Install the adapter" again. We have not yet

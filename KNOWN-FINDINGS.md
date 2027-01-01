@@ -1816,3 +1816,32 @@ AS THEY ARE: the cancels of merge.js, whole.js and offer-hold.js (each takes its
 LIMITS KNOWN AT RELEASE: a record that ended `paid_unsettled` stays so — nothing in LND can collect on a cancelled
 invoice. Tested against stand-ins for LND with a counted clock (hold-cancel.test.js, each check ends on what was paid
 out against what was collected; the files of 0.163.0 fail it). NOT SEEN: on a box.
+
+**0.163.2.** The adapter's own payment must end before the payment it is paid from. FOUND on 2026-12-31 while the code
+that holds a payer's parts was run through every order of a wallet that answers late; no use of it has been seen.
+WHERE: the two rails on which the adapter holds the payer's payment at LND's interceptor and pays the wallet with a
+payment of its own — a first payment that opens a channel (openChannelAndForward), and a payment replayed to a wallet
+that was away (trampolineForwardHeld). The held parts (`jitInflight`, 0.114.0) wait for LND's word on that payment.
+CAUSE 1. `JIT_INFLIGHT_MAX_MS` (six hours) was written "with no tip at all" and ran always: after six hours the parts
+were failed back to the payer while the wallet could still take the adapter's payment. A wallet silent for six hours
+and one minute was then paid from the provider's own sats.
+CAUSE 2. Nothing compared the two block limits. A channel-opening payment is paid on with the block limit the payment
+itself asks for the wallet (`outgoing_expiry`); a replay with tip + 80. LND fails a held part back by itself at the
+part's `auto_fail_height`. A payment that asks for a wallet limit at or above that block — which a payer can make —
+left a wallet able to wait until the part had gone back and to take the adapter's payment afterwards.
+NOW: the six hours apply only where the tip or the part's `auto_fail_height` cannot be read; with both known the parts
+are held until three blocks below the `auto_fail_height`, as before. And `ownPaymentEndsTooLate`: the adapter sends no
+payment of its own whose end lies fewer than `LSPS2_OWN_PAYMENT_MIN_GAP_BLOCKS` (34) below the `auto_fail_height`. A
+channel-opening payment that asks for it is failed back before anything opens; a replay is not paid by the adapter and
+goes back to LND's own forward, which keeps the payer's part until its own outgoing part is answered. The Console's
+Settings show the figure. An honest payment leaves about 61 blocks on an invoice's route and about 125 on an offer's.
+NOT CHANGED: fees, limits, routes and their fields, the stores, the keys; push.js and every other file.
+STILL OPEN, NOT IN THIS RELEASE: a Lightning address' hold and a Push Key pay the wallet through deliverToWallet, whose
+payment ends at tip + 80 (or the wallet's own figure if higher) while the held payment it is paid from ends where its
+own invoice says. A delivery late in a long hold can end above the block at which LND cancels the held invoice; by the
+figures in the code that is a delivery later than about 52 blocks into a Lightning address' hold. Read, not tested.
+LIMITS KNOWN AT RELEASE: LND's own figures (the block at which it fails a held part back, the blocks it needs to end
+an unanswered payment on-chain) were not re-read for this release; 34 is the author's choice and is a setting. A payer
+whose route leaves fewer than 34 blocks is refused where it was served before. Tested against stand-ins for LND with a
+counted clock and counted blocks (own-payment-end.test.js, part B ends every order on what was paid out against what was
+collected; the file of 0.163.1 fails it). NOT SEEN: on a box.

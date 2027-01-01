@@ -5591,6 +5591,28 @@ async function flushVariable(promise, scidHex, paymentHashHex) {
   }
 }
 
+// ── the own-payment end rule (0.163.2, 2026-12-31 — DP 20:37 "Yes, build and push the adapter") ──────────────────────
+// On the rails where the adapter holds a payer's payment at LND's interceptor and pays the wallet with a payment OF ITS
+// OWN (a first payment that opens a channel; a payment replayed to a wallet that was away), the adapter's own payment
+// must END before the payer's payment it is paid from. LND sends a held part back to the payer by itself at the part's
+// auto_fail_height, whatever the adapter wants. A wallet that is silent until then and takes the adapter's payment
+// afterwards is paid while the payer has its sats back: paid, not collected. So the block at which the adapter's own
+// payment ends (on a channel-opening payment: the block limit the payer's payment asks for the wallet; on a replay:
+// tip + 80) must lie at least OWN_PAYMENT_MIN_GAP_BLOCKS below the auto_fail_height — the blocks LND has to end its own
+// unanswered payment on-chain and learn what became of it while the payer's part is still held. A payment that leaves
+// fewer is not paid by the adapter: a channel-opening payment is failed back before anything opens; a replay is left to
+// LND's own forward (which holds the payer's part until its own outgoing part is answered). An honest payment leaves
+// far more: the wallet's invoice states 80 blocks for this provider's hop (an offer's route: 144), of which LND keeps
+// some for itself (19 on LND 0.21 as recalled from its source — not re-read for this release).
+// A height that cannot be read decides nothing here: the checks of before stand.
+const OWN_PAYMENT_MIN_GAP_BLOCKS = (() => { const n = parseInt(process.env.LSPS2_OWN_PAYMENT_MIN_GAP_BLOCKS || '34', 10); return Number.isFinite(n) && n >= 0 ? n : 34; })();
+function ownPaymentEndsTooLate(ownEndHeight, autoFailHeight) {
+  const end = parseInt(ownEndHeight, 10) || 0, autoFail = parseInt(autoFailHeight, 10) || 0;
+  if (!(end > 0) || !(autoFail > 0)) return false;
+  return autoFail - end < OWN_PAYMENT_MIN_GAP_BLOCKS;
+}
+// ── end of the own-payment end rule
+
 // 0.114.0 (S63, Kimi round 2 F1 — DP "Agreed" 2026-10-26 17:00): when LND still owns the inner payment to the wallet
 // (the 30-s bomb fired, or SendToRoute says an attempt is in flight), the payer's HTLC(s) are HELD, not failed. The park
 // keeps every circuit of the hash; a probe asks LND what became of the payment (ListPayments — the LNURLP belt's way):
@@ -5598,6 +5620,11 @@ async function flushVariable(promise, scidHex, paymentHashHex) {
 // the guard told; and three blocks before LND would fail the inbound itself (auto_fail_height) the probe FAILs it —
 // the one residue: an inner that settles after that is paid from the operator's balance (MANUAL ATTENTION logged).
 // Before: FAIL_TEMP at once, and a late inner success paid the wallet while the payer had been refunded.
+// 0.163.2: the six hours of JIT_INFLIGHT_MAX_MS are for a payment whose block limit cannot be read (no tip, or no
+// auto_fail_height on the record). With both known the blocks alone decide. Until 0.163.2 the six hours ran always: a
+// wallet silent for six hours could take the adapter's payment after the payer's parts had been failed back — paid, not
+// collected. The residue named above is met at the start by the own-payment end rule: the adapter sends no payment of
+// its own whose end lies under OWN_PAYMENT_MIN_GAP_BLOCKS below the auto_fail_height.
 const jitInflight = new Map();   // payment hash → { circuits, promise, scidHex, guardCp, forwardAmountMsat, auto_fail_height, at, kind, held, why }
 const JIT_INFLIGHT_HEADROOM_BLOCKS = 3;
 const JIT_INFLIGHT_MAX_MS = 6 * 3600 * 1000;   // with no tip at all: six hours, then FAIL
@@ -5682,7 +5709,7 @@ async function jitInflightTick() {
     if (pay && pay.status === 'FAILED') { jitInflightFail(rec, 'FAILED: ' + String(pay.failure_reason || 'FAILED'), true); continue; }
     const tip = currentBlockHeight || 0;
     const outOfBlocks = tip > 0 && rec.auto_fail_height > 0 && tip >= rec.auto_fail_height - JIT_INFLIGHT_HEADROOM_BLOCKS;
-    const outOfTime = Date.now() - rec.at > JIT_INFLIGHT_MAX_MS;
+    const outOfTime = !(tip > 0 && rec.auto_fail_height > 0) && Date.now() - rec.at > JIT_INFLIGHT_MAX_MS;   // 0.163.2: only where the blocks cannot be read
     if (outOfBlocks || outOfTime) {
       console.error(`[LSPS2] 0.114.0: inner payment for ${rec.hash.slice(0,16)}… still LND's at the inbound's deadline (${outOfBlocks ? 'block ' + tip + ' of ' + rec.auto_fail_height : '6 h'}) — FAILing the inbound; if the inner settles later the wallet is paid from this node's balance: MANUAL ATTENTION hash=${rec.hash}`);
       jitInflightFail(rec, 'deadline: inner still in flight', false);
@@ -5732,6 +5759,15 @@ async function openChannelAndForward(req, promise, scidHex, paymentHashHex) {
   if (jitGuard.walletBlocked(promise.client_pubkey)) {   // 0.111.0: this wallet's own failed opens block it alone
     trampolineForwardsFailed += 1;
     console.error(`[JIT-GUARD] wallet ${promise.client_pubkey.slice(0,16)}… is BLOCKED from JIT opens — the open is refused (its own failed opens; clears 24 h after the last, or from the Console)`);
+    return FAIL_TEMP;
+  }
+  // 0.163.2 THE OWN-PAYMENT END RULE, BEFORE ANYTHING OPENS: the payment the adapter will send over the new channel ends at
+  // the block limit this payment asks for the wallet (req.outgoing_expiry, the route built below).
+  if (ownPaymentEndsTooLate(req.outgoing_expiry, req.auto_fail_height)) {
+    trampolineForwardsFailed += 1;
+    console.error(`[LSPS2] 0.163.2: the payment for scid=${scidHex} asks for a wallet block limit of ${req.outgoing_expiry} while LND sends its held part(s) back at block ${req.auto_fail_height} — under ${OWN_PAYMENT_MIN_GAP_BLOCKS} blocks apart (hash=${String(paymentHashHex).slice(0,16)}…): failing every part back, nothing opens, nothing is paid`);
+    try { SM.emit('hold_refused', { hash: paymentHashHex, why: 'own payment would end too late' }); } catch (_) {}
+    jitFailSiblings(promise, req, 'own payment would end too late');
     return FAIL_TEMP;
   }
   let _guardCp = '';   // 0.104.0: the channel point the guard remembers, once the funding is published
@@ -6928,6 +6964,10 @@ async function trampolineForwardHeld(held, paymentHashHex, invSec) {
   }
   const amtMsat = String(held.outgoing_amount_msat);
   const expiry = tip + 80;
+  if (ownPaymentEndsTooLate(expiry, held.auto_fail_height)) {   // 0.163.2 (the own-payment end rule): this delivery is the adapter's own payment — it must end before the held payment it is paid from
+    if (!held._ownEndLate) { held._ownEndLate = Date.now(); console.error(`[B-10] 0.163.2: LND sends the held HTLC ${String(paymentHashHex).slice(0,16)}… back at block ${held.auto_fail_height}; the adapter's own payment to the wallet would end at block ${expiry} — under ${OWN_PAYMENT_MIN_GAP_BLOCKS} blocks apart: not paid by the adapter (LND's own forward, or the hold's timer, ends it)`); }
+    return false;
+  }
   const route = {
     total_time_lock: expiry,
     total_amt_msat: amtMsat,
@@ -7805,6 +7845,7 @@ function settingsReport() {
     row('Guardrails', 'open fee ladder', 'JIT_FEE_LADDER_SATS', JIT_FEE_LADDER.map((x) => x.toLocaleString('en-US')).join(' · '), 'sats', 'a wallet\'s 1st, 2nd … JIT open in the window; the last step for every open after; × the scarcity multiplier; never below the open-fee floor or the % of the payment' + (JIT_FEE_LADDER_BAD ? ' · the setting is unreadable — the default is used' : '')),   // 0.90.0
     row('Guardrails', 'window', 'LSPS2_JIT_WINDOW_DAYS', Math.round(JIT_WINDOW_MS / 86400000), 'days', ''),
     row('Guardrails', 'floor opens per day', 'JIT_FLOOR_MAX_OPENS_PER_DAY', JIT_FLOOR_MAX_OPENS_PER_DAY, '', ''),
+    row('Guardrails', 'own payment ends before', 'LSPS2_OWN_PAYMENT_MIN_GAP_BLOCKS', OWN_PAYMENT_MIN_GAP_BLOCKS, 'blocks', 'a payment the adapter sends to a wallet itself must end at least this many blocks below the block at which LND sends the payer\'s held part back (0.163.2)'),
     row('Guardrails', 'promise validity', 'LSPS2_PROMISE_VALIDITY_SECS', L.promise_validity_secs, 's', 'the quote clock — an ask with no invoice secret yet is dropped after this'),
     row('Guardrails', 'promise reservation', 'LSPS2_RESERVATION_HOURS', L.reservation_validity_hours, 'h', 'the reservation clock — a promise with its invoice secret registered lives this long (0.119.2); payments after it fail'),
     row('Guardrails', 'live promises per wallet', 'LSPS2_MAX_LIVE_PROMISES_PER_WALLET', JIT_PROMISE_CAPS.per_wallet, '', 'over it, the wallet\'s oldest idle promise is dropped for the new ask (0.119.2)'),
