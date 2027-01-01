@@ -2640,6 +2640,9 @@ function lnurlpHoldMs(pubkeyHex) {
   return Math.max(0, Math.min(dial, blocksMs));
 }
 const lnurlpHoldTimers = new Map();   // hashHex -> timeout: cancels an accepted hold at the dial
+// 0.163.1 (2026-12-31, push.js's rule on this rail too): a hold is either being paid on or being cancelled, never both. The
+// hashes whose cancel is on its way to LND; a delivery looks here, and at the status, after every wait it has made.
+const lnurlpCancelling = new Set();
 function lnurlpArmHoldTimer(name, entry, msOverride) {   // 0.114.0: msOverride — the watcher's arm for a hold that predates this process
   const rec = lnurlpRegistry[name]; if (!rec) return;
   const ms = Number.isFinite(msOverride) ? msOverride : lnurlpHoldMs(rec.client_pubkey);
@@ -2647,7 +2650,7 @@ function lnurlpArmHoldTimer(name, entry, msOverride) {   // 0.114.0: msOverride 
   const fire = async () => {
     lnurlpHoldTimers.delete(entry.hash);
     if (entry.status !== 'accepted') return;   // delivered or already gone
-    if (entry._delivering || entry._inflight_at) {   // 0.114.0 (F2, this rail's twin): never cancel while the delivery is in flight — a minute more, the belt probes
+    if (entry._delivering || entry._inflight_at || entry._outran) {   // 0.114.0 (F2, this rail's twin): never cancel while the delivery is in flight — a minute more, the belt probes · 0.163.1: `_outran` (below)
       console.log(`[LNURLP] ${name}: hold window over but the delivery is in flight hash=${entry.hash.slice(0,16)} — the hold stays a minute more`);
       lnurlpHoldTimers.set(entry.hash, setTimeout(() => fire().catch(() => {}), 60000));
       return;
@@ -2655,7 +2658,17 @@ function lnurlpArmHoldTimer(name, entry, msOverride) {   // 0.114.0: msOverride 
     console.log(`[LNURLP] ${name}: hold window over (${Math.round(ms / 1000)}s) hash=${entry.hash.slice(0,16)} — cancelling, the sender's sats return`);
     await lnurlpCancelOuter(name, entry, 'hold expired');
   };
-  if (ms <= 0) { fire().catch(() => {}); return; }   // "Off": nothing is held for this wallet
+  // Payment holding "Off": nothing is held for a wallet that is away; one that is OPEN is served (the 0.152.2 rule, here since
+  // 0.163.1 — until then the cancel went out while the same payment was being delivered to the open wallet: paid, not collected)
+  if (ms <= 0) {
+    lnurlpHoldTimers.set(entry.hash, setTimeout(() => fire().catch(() => {}), JIT_NO_HOLD_OPEN_MS));
+    isPeerConnected(rec.client_pubkey).catch(() => false).then((open) => {
+      if (open) return;
+      const w = lnurlpHoldTimers.get(entry.hash); if (w) clearTimeout(w);
+      fire().catch(() => {});
+    });
+    return;
+  }
   lnurlpHoldTimers.set(entry.hash, setTimeout(() => fire().catch(() => {}), ms));
 }
 // 0.81.0 (S49, DP): LUD-12 — the payer's note to the payee. Advertised on the payRequest, kept on the hash
@@ -3320,17 +3333,20 @@ const LNURLP_PERMANENT_CODES = new Set(['INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS', 
 let lnurlpListPaymentsBlind = false;
 async function lnurlpProbeInflight(name, entry) {
   if (lnurlpListPaymentsBlind) {
+    entry._outran = true;   // 0.163.1: this key cannot learn what became of a send LND still owns — the hold is never cancelled from here on; LND ends it
     if (Date.now() - entry._inflight_at > 60000) delete entry._inflight_at;   // allow one re-send a minute
     return;
   }
-  let r;
-  try { r = await lndGet('/v1/payments?include_incomplete=true&reversed=true&max_payments=100'); }
-  catch (e) {
+  // 0.163.1: the whole list since the payment arrived (before: the last 100), and an error is an error — LND's error body comes back as data
+  const look = await lijDelegate._test.lookupPaymentByHash((_m, p) => lndGet(p), entry.hash, Math.floor(Number(entry.accepted_at || entry.reserved_at || 0) / 1000) - 600);
+  if (entry.status !== 'accepted' || !entry._inflight_at) return;   // 0.163.1: the send's own answer came while LND was asked
+  if (look.unknown) {
+    const e = { message: look.unknown };
     if (/permission|403|401/i.test(e.message)) { lnurlpListPaymentsBlind = true; console.warn('[LNURLP] in-flight truth unavailable: ListPayments is not in this macaroon — the belt will re-send once a minute instead'); }
     return;
   }
-  const pay = (r && r.payments || []).find((x) => String(x.payment_hash || '').toLowerCase() === entry.hash);
-  if (!pay) { if (Date.now() - entry._inflight_at > 120000) delete entry._inflight_at; return; }
+  const pay = look.found;
+  if (!pay) { if (Date.now() - entry._inflight_at > 120000) { delete entry._inflight_at; delete entry.send_started_at; } return; }
   if (pay.status === 'SUCCEEDED' && /^[0-9a-f]{64}$/i.test(String(pay.payment_preimage || ''))) {
     entry.preimage = Buffer.from(pay.payment_preimage, 'hex').toString('base64');   // 0.114.0 (F3)
     try { await lndSettleHoldOrThrow(entry.preimage); }
@@ -3339,11 +3355,11 @@ async function lnurlpProbeInflight(name, entry) {
       console.error(`[LNURLP] ${name}: OUTER SETTLE FAILED after late inner success (${entry.settle_error}) — hash=${entry.hash} settle_pending, the watcher retries`);
       return;
     }
-    entry.status = 'settled'; entry.settled_at = Date.now(); delete entry._inflight_at; delete entry.settle_error; lnurlpPersist(); lnurlpStopWatch(entry.hash);
+    entry.status = 'settled'; entry.settled_at = Date.now(); delete entry._inflight_at; delete entry.send_started_at; delete entry.settle_error; lnurlpPersist(); lnurlpStopWatch(entry.hash);
     console.log(`[LNURLP] ${name}: SETTLED (late — inner succeeded after the RPC deadline) hash=${entry.hash.slice(0,16)}…`);
     zapSettled(name, entry);   // 0.131.0
   } else if (pay.status === 'FAILED') {
-    delete entry._inflight_at;
+    delete entry._inflight_at; delete entry.send_started_at;
     const reason = String(pay.failure_reason || '');
     if (/INCORRECT_PAYMENT_DETAILS/.test(reason)) {
       console.warn(`[LNURLP] ${name}: recipient refused (${reason}) — cancelling the held original now`);
@@ -3588,7 +3604,10 @@ async function lnurlpDeliver(name, entry) {
   if (!rec) return;
   const client = rec.client_pubkey;
   if (!(await isPeerConnected(client))) return;   // v0.34.0: peer truth, not registry   // wake already sent; reconnect sweep retries
+  if (entry.status !== 'accepted' || entry._delivering || entry._inflight_at || lnurlpCancelling.has(entry.hash)) return;   // 0.163.1: looked at again after the wait above — and taken in the same step
   entry._delivering = true;
+  entry.send_started_at = Date.now(); lnurlpPersist();   // 0.163.1: on disk before the send — a stop in the middle of it is followed by asking LND (lnurlpBootResume)
+  const nothingPaid = () => { delete entry.send_started_at; lnurlpPersist(); };
   try {
     const amt = BigInt(entry.amount_msat);
     // 0.134.0: a seller's subscription payment — the seller service's fee (SUBS_SELLER_FEE_PCT, capped) comes off what is
@@ -3597,10 +3616,11 @@ async function lnurlpDeliver(name, entry) {
     // 0.78.0: ONE delivery for every rail that pays a wallet on this LSP (see deliverToWallet)
     const out = await deliverToWallet({ client, hashHex: entry.hash, secretHex: entry.secret, amountMsat: amt - subsFee, tag: `LNURLP ${name}`, jitTag: 'lnurlp:' + name });
     if (out.kind === 'refuse') { await lnurlpCancelOuter(name, entry, out.reason); return; }
-    if (out.kind === 'retry') return;   // logged inside; the next sweep retries
+    if (out.kind === 'retry') { nothingPaid(); return; }   // logged inside; the next sweep retries
     if (out.kind === 'rejected') {
       console.error(`[LNURLP] ${name}: sendToRouteV2 rejected: ${out.error}`);
       if (/attempted value exceeds|DEADLINE_EXCEEDED|payment in flight|already/i.test(out.error)) entry._inflight_at = Date.now();   // 0.67.0: LND still owns an attempt — probe, don't re-send
+      else nothingPaid();
       return;
     }
     const attempt = out.attempt, innerMsat = out.innerMsat, feeMsat = out.feeMsat;
@@ -3615,6 +3635,7 @@ async function lnurlpDeliver(name, entry) {
         return;
       }
       console.error(`[LNURLP] ${name}: inner leg did not succeed (status=${attempt ? attempt.status : 'none'} code=${fc} source=${fsrc === undefined ? '?' : fsrc}) — retry next sweep`);
+      nothingPaid();
       return;
     }
     const preB64 = Buffer.isBuffer(attempt.preimage)
@@ -3634,7 +3655,7 @@ async function lnurlpDeliver(name, entry) {
     }
     entry.status = 'settled';
     entry.settled_at = Date.now();
-    delete entry._delivering; delete entry.settle_error;
+    delete entry._delivering; delete entry.settle_error; delete entry.send_started_at;
     lnurlpPersist();
     lnurlpStopWatch(entry.hash);
     console.log(`[LNURLP] ${name}: SETTLED ${innerMsat} msat delivered, fee ${feeMsat} msat kept, hash=${entry.hash.slice(0,16)}…`);
@@ -3721,7 +3742,10 @@ function lnurlpRegisterReplace(name, old, neu) {
   return true;
 }
 
+// called by the hold's timers (never while a delivery is under way) and by the delivery itself after a send that paid nothing
 async function lnurlpCancelOuter(name, entry, why) {
+  if (entry.status !== 'accepted' || lnurlpCancelling.has(entry.hash)) return;   // 0.163.1
+  lnurlpCancelling.add(entry.hash);   // 0.163.1: no delivery starts while the cancel is on its way to LND
   try {
     await lndPost('/v2/invoices/cancel', { payment_hash: Buffer.from(entry.hash, 'hex').toString('base64') });
   } catch (e) {
@@ -3729,6 +3753,7 @@ async function lnurlpCancelOuter(name, entry, why) {
   }
   entry.status = 'burned';
   entry.burn_reason = why;
+  delete entry.send_started_at; lnurlpCancelling.delete(entry.hash);   // 0.163.1: the status is no longer 'accepted' — no delivery can start
   lnurlpPersist();
   lnurlpStopWatch(entry.hash);
 }
@@ -3776,7 +3801,7 @@ function lnurlpWatch(name, entry) {
         if (!lnurlpHoldTimers.has(entry.hash)) {   // 0.75.2: a hold that predates this process gets its clock from accepted_at
           const rec2 = lnurlpRegistry[name];
           const left = rec2 ? lnurlpHoldMs(rec2.client_pubkey) - (Date.now() - (entry.accepted_at || Date.now())) : 0;
-          if (left <= 0 && !(entry._delivering || entry._inflight_at)) { lnurlpCancelOuter(name, entry, 'hold expired').catch(() => {}); }
+          if (left <= 0 && !(entry._delivering || entry._inflight_at || entry._outran)) { lnurlpCancelOuter(name, entry, 'hold expired').catch(() => {}); }
           else { lnurlpArmHoldTimer(name, entry, Math.max(left, 60000)); }   // 0.114.0 (F2): the one timer, with its in-flight guard
         }
         // v0.28.0 (S30): watcher belt — re-attempt every 4s while accepted;
@@ -3824,6 +3849,7 @@ function lnurlpBootResume() {
     for (const entry of (rec.entries || [])) {
       if (entry.status === 'reserved' || entry.status === 'accepted' || entry.status === 'settle_pending') {   // 0.114.0 (F3): a pending settle is resumed
         delete entry._delivering;
+        if (entry.status === 'accepted' && entry.send_started_at && !entry._inflight_at) { entry._inflight_at = Date.now(); console.log(`[LNURLP] ${name}: a delivery was under way at the last stop hash=${entry.hash.slice(0,16)} — LND is asked what became of it`); }   // 0.163.1
         lnurlpWatch(name, entry);
         resumed += 1;
       }

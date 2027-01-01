@@ -60,6 +60,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { lookupPaymentByHash } = require('./delegate.js')._test;   // 0.163.1: what became of ONE payment, the whole list walked
 
 const VOID_DOMAIN = 'lij-push-void:v1|';
 const int = (v, d) => { const n = parseInt(v, 10); return Number.isFinite(n) ? n : d; };
@@ -103,6 +104,19 @@ function createPushRail(deps) {
   const persist = () => { try { fs.writeFileSync(PATH, JSON.stringify(reg)); } catch (e) { log(`[PUSH-KEY] persist failed: ${e.message}`); } };
   const watchers = new Map();   // hash → timeout id
   const expiryTimers = new Map();
+  // 0.163.1 (2026-12-31: a wallet voided its own locks while its claims of them were being paid — paid, never collected):
+  // A HOLD IS EITHER BEING PAID ON OR BEING CANCELLED, NEVER BOTH. `cancelling` holds the hashes whose cancel is on its
+  // way to LND. Each side takes its turn in the SAME STEP as it looks at the other, with nothing awaited in between, and
+  // looks again after every wait it has made:
+  //   a delivery starts only from its live status, with no cancel on its way;
+  //   a cancel starts only with no delivery under way (`_delivering`, or LND still owns one: `deliver_inflight_at`).
+  // `deliver_started_at` goes on disk before a send, so a stop in the middle of one is followed by asking LND about it.
+  const cancelling = new Set();   // 'out:' + hash | 'in:' + hash
+  const beingPaid = (rec) => !!(rec._delivering || rec.deliver_inflight_at);
+  // What LND did under this hash since the record was made: { found } | { absent } | { unknown }. An error, or a list not
+  // read to its end, is `unknown` and decides nothing (before 0.163.1 only the last 100 payments were looked at, and an
+  // error counted as "there is none").
+  const fateOf = (rec) => lookupPaymentByHash((_m, p) => lndGet(p), rec.hash, Math.floor(Number(rec.created || 0) / 1000) - 600);
 
   const holdDays = (windowS) => Math.max(1, Math.ceil(Number(windowS || DEFAULT_WINDOW_S) / 86400));
   const holdFeeMsat = (amountMsat, windowS) => HOLD_FEE_PPM_PER_DAY > 0 ? Math.ceil(Number(amountMsat) * HOLD_FEE_PPM_PER_DAY * holdDays(windowS) / 1_000_000) : 0;   // 0.113.0 (3)
@@ -169,10 +183,11 @@ function createPushRail(deps) {
   // 0.114.0 (F3): a settle that fails leaves the record settle_pending with the preimage KEPT and the watcher on — it
   // retries the settle alone (never the inner delivery, which succeeded); the sender's wake waits for the real settle.
   async function settleOuter(rec, preimageHex, how) {
+    if (rec.status === 'taken') return true;   // 0.163.1: the send's own answer and LND's list may both bring it — settled once
     if (sha256(preimageHex) !== rec.hash) { log(`[PUSH-KEY] ${short(rec.hash)}: a preimage that does not open the hash — refusing to settle (${how})`); return false; }
     try { await settleInvoice(preimageHex); }
     catch (e) {
-      rec.status = 'settle_pending'; rec.preimage = preimageHex; rec.settle_error = String(e.message || e).slice(0, 160); rec.settle_tries = (rec.settle_tries || 0) + 1; delete rec.deliver_inflight_at; persist();
+      rec.status = 'settle_pending'; rec.preimage = preimageHex; rec.settle_error = String(e.message || e).slice(0, 160); rec.settle_tries = (rec.settle_tries || 0) + 1; delete rec.deliver_inflight_at; delete rec.deliver_started_at; persist();
       log(`[PUSH-KEY] ${short(rec.hash)}: OUTER SETTLE FAILED after ${how} (${rec.settle_error}) — the recipient is paid; settle_pending, the watcher retries (try ${rec.settle_tries})`);
       watchOut(rec.hash);
       return false;
@@ -181,7 +196,7 @@ function createPushRail(deps) {
     return true;
   }
   function markTaken(rec, preimageHex, how) {
-    rec.status = 'taken'; rec.taken_at = now(); rec.preimage = preimageHex || rec.preimage || null; delete rec.deliver_inflight_at; delete rec.settle_error; noteEnd(rec);   // 0.85.0
+    rec.status = 'taken'; rec.taken_at = now(); rec.preimage = preimageHex || rec.preimage || null; delete rec.deliver_inflight_at; delete rec.deliver_started_at; delete rec.settle_error; noteEnd(rec);   // 0.85.0
     persist(); stopWatch(rec.hash);
     const t = expiryTimers.get(rec.hash); if (t) { timers.clear(t); expiryTimers.delete(rec.hash); }
     const kept = Math.max(0, Number(rec.fee_msat) - Number(rec.fee_spent_msat || 0));
@@ -190,14 +205,19 @@ function createPushRail(deps) {
     wakeSender(rec, 'push_taken').catch(() => {});   // 0.113.0 (1): the sender's wallet settles the HTLC only when it is open
   }
 
+  // 0.163.1: true = the lock is cancelled; false = it is being paid, being cancelled, or over, and nothing was done
   async function cancelOuter(rec, why, status) {
+    if ((rec.status !== 'locked' && rec.status !== 'minted') || beingPaid(rec) || cancelling.has('out:' + rec.hash)) return false;
+    cancelling.add('out:' + rec.hash);
     try { await lndPost('/v2/invoices/cancel', { payment_hash: b64(rec.hash) }); }
     catch (e) { log(`[PUSH-KEY] ${short(rec.hash)}: cancel failed (${e.message})`); }
     rec.status = status; rec.ended_at = now(); rec.end_reason = why; noteEnd(rec);   // 0.85.0
+    cancelling.delete('out:' + rec.hash);   // 0.163.1: the status is no longer 'locked' — no delivery can start
     persist(); stopWatch(rec.hash);
     const t = expiryTimers.get(rec.hash); if (t) { timers.clear(t); expiryTimers.delete(rec.hash); }
     log(`[PUSH-KEY] ${short(rec.hash)}: ${status.toUpperCase()} — ${why}`);
     if (status === 'returned') wakeSender(rec, 'push_returned').catch(() => {});   // 0.113.0 (1): the fail-back reaches the sender's wallet only when it is open
+    return true;
   }
 
   // 0.113.0 (1): the sender's wake — the time by which to open is the lock's HTLC expiry less LND's broadcast delta,
@@ -247,14 +267,14 @@ function createPushRail(deps) {
 
   // ── in-flight truth for a cross-provider delivery that outran the RPC ──
   async function probeDelivery(rec) {
-    let r; try { r = await lndGet('/v1/payments?include_incomplete=true&reversed=true&max_payments=100'); } catch (_) { return; }
-    const pay = ((r && r.payments) || []).find((x) => String(x.payment_hash || '').toLowerCase() === rec.hash);
-    if (!pay) { if (now() - rec.deliver_inflight_at > 120000) { delete rec.deliver_inflight_at; persist(); } return; }
+    const look = await fateOf(rec), pay = look.found;   // 0.163.1
+    if (rec.status !== 'locked' || !rec.deliver_inflight_at) return;   // 0.163.1: the send's own answer came while LND was asked
+    if (!pay) { if (look.absent && now() - rec.deliver_inflight_at > 120000) { delete rec.deliver_inflight_at; delete rec.deliver_started_at; persist(); } return; }
     if (pay.status === 'SUCCEEDED' && /^[0-9a-f]{64}$/i.test(String(pay.payment_preimage || ''))) {
       rec.fee_spent_msat = Number(pay.fee_msat || 0);
       await settleOuter(rec, String(pay.payment_preimage).toLowerCase(), 'late delivery success');
     } else if (pay.status === 'FAILED') {
-      delete rec.deliver_inflight_at; rec.last_deliver_error = String(pay.failure_reason || 'FAILED'); rec.last_deliver_code = deliverCode(rec.last_deliver_error); persist();
+      delete rec.deliver_inflight_at; delete rec.deliver_started_at; rec.last_deliver_error = String(pay.failure_reason || 'FAILED'); rec.last_deliver_code = deliverCode(rec.last_deliver_error); persist();
       log(`[PUSH-KEY] ${short(rec.hash)}: the delivery failed (${rec.last_deliver_error}) — still locked, the recipient may try again`);
     }
   }
@@ -300,11 +320,11 @@ function createPushRail(deps) {
   async function settleIn(rec, how) {
     try { await settleInvoice(rec.preimage); }
     catch (e) {
-      rec.status = 'settle_pending'; rec.settle_error = String(e.message || e).slice(0, 160); rec.settle_tries = (rec.settle_tries || 0) + 1; delete rec.deliver_inflight_at; persist();
+      rec.status = 'settle_pending'; rec.settle_error = String(e.message || e).slice(0, 160); rec.settle_tries = (rec.settle_tries || 0) + 1; delete rec.deliver_inflight_at; delete rec.deliver_started_at; persist();
       log(`[PUSH-KEY] claim ${short(rec.hash)}: OUTER SETTLE FAILED after ${how} (${rec.settle_error}) — the recipient is paid; settle_pending, the watcher retries (try ${rec.settle_tries})`);
       return false;
     }
-    rec.status = 'settled'; rec.settled_at = now(); delete rec.settle_error; delete rec.deliver_inflight_at; persist(); stopWatch(rec.hash);
+    rec.status = 'settled'; rec.settled_at = now(); delete rec.settle_error; delete rec.deliver_inflight_at; delete rec.deliver_started_at; persist(); stopWatch(rec.hash);
     const ht = expiryTimers.get('in:' + rec.hash); if (ht) { timers.clear(ht); expiryTimers.delete('in:' + rec.hash); }
     const fee = BigInt(rec.open_fee_msat || 0), inner = BigInt(rec.delivered_msat || rec.amount_msat);
     try { plRecord(fee > 0n ? 'open_fee' : 'hold_fee', { msat: Number(fee), moved_msat: Number(inner), wallet: rec.client_pubkey, hash: rec.hash }); } catch (_) {}
@@ -314,16 +334,16 @@ function createPushRail(deps) {
   }
   // 0.114.0 (F2, the claim side): a delivery that outran the RPC — LND still owns it; ask LND, never a second send
   async function probeIn(rec) {
-    let r; try { r = await lndGet('/v1/payments?include_incomplete=true&reversed=true&max_payments=100'); } catch (_) { return; }
-    const pay = ((r && r.payments) || []).find((x) => String(x.payment_hash || '').toLowerCase() === rec.hash);
-    if (!pay) { if (now() - rec.deliver_inflight_at > 120000) { delete rec.deliver_inflight_at; persist(); } return; }
+    const look = await fateOf(rec), pay = look.found;   // 0.163.1
+    if (rec.status !== 'accepted' || !rec.deliver_inflight_at) return;   // 0.163.1: the send's own answer came while LND was asked
+    if (!pay) { if (look.absent && now() - rec.deliver_inflight_at > 120000) { delete rec.deliver_inflight_at; delete rec.deliver_started_at; persist(); } return; }
     if (pay.status === 'SUCCEEDED' && /^[0-9a-f]{64}$/i.test(String(pay.payment_preimage || ''))) {
       const pre = String(pay.payment_preimage).toLowerCase();
       if (sha256(pre) !== rec.hash) { log(`[PUSH-KEY] claim ${short(rec.hash)}: the late preimage does not open the hash — not settling`); delete rec.deliver_inflight_at; persist(); return; }
       rec.preimage = pre; if (!rec.delivered_msat) rec.delivered_msat = String(pay.value_msat || rec.amount_msat); if (!rec.open_fee_msat) rec.open_fee_msat = '0';
       await settleIn(rec, 'late delivery success');
     } else if (pay.status === 'FAILED') {
-      delete rec.deliver_inflight_at; rec.inner_fails = (rec.inner_fails || 0) + 1; persist();
+      delete rec.deliver_inflight_at; delete rec.deliver_started_at; rec.inner_fails = (rec.inner_fails || 0) + 1; persist();
       log(`[PUSH-KEY] claim ${short(rec.hash)}: the in-flight delivery FAILED (${pay.failure_reason || 'FAILED'}) — try ${rec.inner_fails}, the next tick delivers again`);
     }
   }
@@ -332,7 +352,10 @@ function createPushRail(deps) {
     if (rec.status !== 'accepted' || rec._delivering) return;
     if (rec.deliver_inflight_at) { await probeIn(rec); return; }   // 0.114.0 (F2): LND owns a delivery — probe, never a second send
     if (!(await isPeerConnected(rec.client_pubkey))) return;
+    if (rec.status !== 'accepted' || beingPaid(rec) || cancelling.has('in:' + rec.hash)) return;   // 0.163.1: looked at again after the wait above
     rec._delivering = true;
+    rec.deliver_started_at = now(); persist();   // 0.163.1
+    const nothingPaid = () => { delete rec.deliver_started_at; persist(); };
     try {
       const out = await deliverToWallet({ client: rec.client_pubkey, hashHex: rec.hash, secretHex: rec.secret, amountMsat: BigInt(rec.amount_msat), tag: 'PUSH claim', jitTag: 'push:' + short(rec.hash) });
       if (out.kind === 'refuse') { await cancelIn(rec, out.reason, refuseCode(out.reason)); return; }
@@ -341,7 +364,7 @@ function createPushRail(deps) {
           if (/DEADLINE_EXCEEDED|hard.?timeout|in flight/i.test(String(out.error || ''))) { rec.deliver_inflight_at = now(); persist(); log(`[PUSH-KEY] claim ${short(rec.hash)}: sendToRoute says LND still owns a delivery (${out.error}) — probing`); return; }   // 0.114.0 (F2)
           log(`[PUSH-KEY] claim ${short(rec.hash)}: sendToRoute rejected: ${out.error}`);
         }
-        return;
+        nothingPaid(); return;
       }
       const a = out.attempt;
       if (a && a.status === 'HARD_TIMEOUT') { rec.deliver_inflight_at = now(); persist(); log(`[PUSH-KEY] claim ${short(rec.hash)}: the delivery hit the hard timeout — LND still owns it; probing, no second send`); return; }   // 0.114.0 (F2): a hard timeout is not a failed try
@@ -349,7 +372,7 @@ function createPushRail(deps) {
         const fc = a && a.failure ? a.failure.code : 'unknown';
         if (['INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS', 'INVALID_ONION_VERSION', 'INVALID_ONION_HMAC', 'INVALID_ONION_KEY', 'INVALID_ONION_PAYLOAD'].includes(String(fc))) { await cancelIn(rec, 'recipient refused: ' + fc, 'recipient_refused'); return; }
         const fsrc = a && a.failure ? a.failure.failure_source_index : undefined;   // 0 = our own link, 1 = the wallet
-        rec.inner_fails = (rec.inner_fails || 0) + 1; persist();
+        rec.inner_fails = (rec.inner_fails || 0) + 1; nothingPaid();
         if (String(fc) === 'TEMPORARY_CHANNEL_FAILURE' && (fsrc === 0 || fsrc === undefined) && rec.inner_fails >= 3) { await cancelIn(rec, `no room on the wallet's channel — our LND refused the HTLC ${rec.inner_fails} times (${fc})`, 'no_room'); return; }
         if (rec.inner_fails >= 12) { await cancelIn(rec, `the delivery did not succeed after ${rec.inner_fails} tries (${a ? a.status : 'none'} ${fc}, source ${fsrc === undefined ? '?' : fsrc})`, 'delivery_failed'); return; }
         log(`[PUSH-KEY] claim ${short(rec.hash)}: inner leg did not succeed (${a ? a.status : 'none'} ${fc}, source ${fsrc === undefined ? '?' : fsrc}) — try ${rec.inner_fails}, retry next tick`);
@@ -361,9 +384,12 @@ function createPushRail(deps) {
       await settleIn(rec, 'inner success');   // 0.114.0 (F3)
     } finally { delete rec._delivering; }
   }
+  // called by the claim window's timer (never while a delivery is under way) and by the delivery itself after a send that paid nothing
   async function cancelIn(rec, why, code) {
+    if (rec.status !== 'accepted' || cancelling.has('in:' + rec.hash)) return;
+    cancelling.add('in:' + rec.hash);   // 0.163.1: no delivery starts while the cancel is on its way to LND
     try { await lndPost('/v2/invoices/cancel', { payment_hash: b64(rec.hash) }); } catch (e) { log(`[PUSH-KEY] claim ${short(rec.hash)}: cancel failed (${e.message})`); }
-    rec.status = 'burned'; rec.end_reason = why; rec.end_code = code || 'refused'; rec.ended_at = now(); persist(); stopWatch(rec.hash);
+    rec.status = 'burned'; rec.end_reason = why; rec.end_code = code || 'refused'; rec.ended_at = now(); delete rec.deliver_started_at; cancelling.delete('in:' + rec.hash); persist(); stopWatch(rec.hash);
     const ht = expiryTimers.get('in:' + rec.hash); if (ht) { timers.clear(ht); expiryTimers.delete('in:' + rec.hash); }
     log(`[PUSH-KEY] claim ${short(rec.hash)}: BURNED — ${why}`);
     // 0.116.0 (F6): a delivery that burned after a channel was opened for the claimant — that key waits 24 h before
@@ -427,19 +453,22 @@ function createPushRail(deps) {
   async function deliverDirect(rec, client, secret) {
     if (!(await isPeerConnected(client))) return { ok: false, reason: 'wallet not connected' };
     if (rec._delivering || rec.deliver_inflight_at) { if (rec.deliver_inflight_at) probeDelivery(rec).catch(() => {}); return { ok: false, error: 'in_flight', reason: 'a delivery for this key is already in flight', in_flight: true }; }   // 0.114.0 (F2): one delivery at a time
+    if (rec.status !== 'locked' || cancelling.has('out:' + rec.hash)) return { ok: false, error: 'not available', status: rec.status, reason: 'the sender cancelled this key' };   // 0.163.1: looked at again after every wait above
     rec._delivering = true;   // 0.114.0 (F2): the expiry timer reads this (bootResume clears it)
+    rec.deliver_started_at = now(); persist();   // 0.163.1
+    const nothingPaid = () => { delete rec.deliver_started_at; persist(); };
     let out;
     try { out = await deliverToWallet({ client, hashHex: rec.hash, secretHex: secret, amountMsat: BigInt(rec.amount_msat), tag: 'PUSH direct', jitTag: 'push:' + short(rec.hash) }); }
     finally { delete rec._delivering; }
-    if (out.kind === 'refuse') return { ok: false, error: 'cannot_receive', reason: refuseCode(out.reason), detail: out.reason };
-    if (out.kind === 'retry') return { ok: false, reason: 'retry: ' + out.reason };
+    if (out.kind === 'refuse') { nothingPaid(); return { ok: false, error: 'cannot_receive', reason: refuseCode(out.reason), detail: out.reason }; }
+    if (out.kind === 'retry') { nothingPaid(); return { ok: false, reason: 'retry: ' + out.reason }; }
     if (out.kind === 'rejected') {
       if (/DEADLINE_EXCEEDED|hard.?timeout|in flight/i.test(String(out.error || ''))) { rec.deliver_inflight_at = now(); rec.claimant = client; rec.fee_spent_msat = 0; persist(); log(`[PUSH-KEY] ${short(rec.hash)}: direct delivery — LND still owns a send (${out.error}); probing`); return { ok: false, error: 'in_flight', reason: 'in_flight', in_flight: true }; }   // 0.114.0 (F2)
-      return { ok: false, reason: 'rejected: ' + out.error };
+      nothingPaid(); return { ok: false, reason: 'rejected: ' + out.error };
     }
     const a = out.attempt;
     if (a && a.status === 'HARD_TIMEOUT') { rec.deliver_inflight_at = now(); rec.claimant = client; rec.fee_spent_msat = 0; persist(); log(`[PUSH-KEY] ${short(rec.hash)}: direct delivery hit the hard timeout — LND still owns it; probing`); return { ok: false, error: 'in_flight', reason: 'in_flight', in_flight: true }; }   // 0.114.0 (F2)
-    if (!a || a.status !== 'SUCCEEDED') return { ok: false, reason: 'delivery did not succeed: ' + (a && a.failure ? a.failure.code : (a ? a.status : 'none')) };
+    if (!a || a.status !== 'SUCCEEDED') { nothingPaid(); return { ok: false, reason: 'delivery did not succeed: ' + (a && a.failure ? a.failure.code : (a ? a.status : 'none')) }; }
     const pre = preHex(a.preimage);
     rec.claimant = client; rec.fee_spent_msat = 0; rec.delivered_msat = String(out.innerMsat); rec.open_fee_msat = String(out.feeMsat);
     const ok = await settleOuter(rec, pre, 'direct delivery');
@@ -456,6 +485,7 @@ function createPushRail(deps) {
     if (String(pr.payment_hash).toLowerCase() !== rec.hash) return { ok: false, reason: 'the invoice is not for this Push Key' };
     if (String(pr.num_msat || '0') !== String(rec.amount_msat)) return { ok: false, reason: `the invoice asks ${pr.num_msat} msat, the push holds ${rec.amount_msat}` };
     if (String(pr.destination || '').toLowerCase() === String(localPubkey() || '').toLowerCase()) return { ok: false, reason: 'the invoice is this provider\'s own — claim directly' };
+    if (rec.status !== 'locked' || beingPaid(rec) || cancelling.has('out:' + rec.hash)) return { ok: false, error: 'not available', status: rec.status, reason: 'this key was cancelled, or is already being paid' };   // 0.163.1: looked at again after every wait above
     rec.deliver_inflight_at = now(); rec.claimant = claimant; persist();
     let pay;
     try {
@@ -596,8 +626,8 @@ function createPushRail(deps) {
       if (recovered !== pk) { log(`[PUSH-KEY] ${short(hash)}: BAD void signature from ${ip}`); return j({ ok: false, error: 'bad_signature' }, 401); }
       if (rec.status === 'taken') return j({ ok: false, error: 'already taken', status: rec.status }, 409);
       if (rec.status !== 'locked' && rec.status !== 'minted') return j({ ok: true, status: rec.status });
-      if (rec.deliver_inflight_at) return j({ ok: false, error: 'a delivery is in flight — try again in a minute', status: rec.status }, 409);
-      await cancelOuter(rec, 'voided by the sender', 'void');
+      // 0.163.1: cancelOuter looks and takes its turn in one step — a claim being paid here (`_delivering`) refuses the void too
+      if (!(await cancelOuter(rec, 'voided by the sender', 'void'))) return j({ ok: false, error: 'a delivery is in flight — try again in a minute', status: rec.status }, 409);
       return j({ ok: true, status: 'void' });
     }
 
@@ -690,8 +720,10 @@ function createPushRail(deps) {
   function bootResume() {
     probeKey().catch((e) => log(`[PUSH-KEY] key probe failed: ${e.message}`));   // 0.83.1: the holder's key, checked once per boot
     let n = 0;
-    for (const rec of Object.values(reg.out)) if (rec.status === 'minted' || rec.status === 'locked' || rec.status === 'settle_pending') { delete rec._delivering; watchOut(rec.hash); if (rec.status === 'locked') armExpiry(rec); n++; }
-    for (const rec of Object.values(reg.in)) if (rec.status === 'reserved' || rec.status === 'accepted' || rec.status === 'settle_pending') { delete rec._delivering; watchIn(rec.hash); n++; }   // 0.114.0 (F3)
+    // 0.163.1: a send was under way when this process last ended; LND may still own it — LND is asked, and nothing is cancelled before it has answered
+    const cutShort = (rec, live) => { if (rec.status === live && rec.deliver_started_at && !rec.deliver_inflight_at) { rec.deliver_inflight_at = now(); log(`[PUSH-KEY] ${short(rec.hash)}: a delivery was under way at the last stop — LND is asked what became of it`); } };
+    for (const rec of Object.values(reg.out)) if (rec.status === 'minted' || rec.status === 'locked' || rec.status === 'settle_pending') { delete rec._delivering; cutShort(rec, 'locked'); watchOut(rec.hash); if (rec.status === 'locked') armExpiry(rec); n++; }
+    for (const rec of Object.values(reg.in)) if (rec.status === 'reserved' || rec.status === 'accepted' || rec.status === 'settle_pending') { delete rec._delivering; cutShort(rec, 'accepted'); watchIn(rec.hash); n++; }   // 0.114.0 (F3)
     if (n) log(`[PUSH-KEY] boot: resumed ${n} watcher(s)`);
     return n;
   }

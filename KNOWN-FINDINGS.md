@@ -1786,3 +1786,33 @@ ADDED AFTER THE RELEASE (2026-12-29, notes only): SEEN in the field the same day
 on 0.163.0 each counted their first run and served a signed report naming the other two providers; a registry on
 0.31.0 took both reports (the signatures verified against the two records' keys) and its list gave each provider what
 the others saw. NOT SEEN: a dropped run in the field (a box whose own line is down); the journals.
+
+**0.163.1.** A held payment is either being paid on or being cancelled, never both. SEEN on one of the author's nodes on
+2026-12-31: two wallets locked Push Keys, claimed their own keys on the same provider, and voided them while the claims
+were being paid. The provider's payments to the wallets went through; the locks they should have been collected from
+were cancelled; the records ended `paid_unsettled`, whose journal line says MANUAL ATTENTION.
+CAUSE 1 (Push Key, since 0.82.0). The void looked only at `deliver_inflight_at`, which a claim on the SAME provider sets
+only after LND's time limit; while that claim is being paid it carries `_delivering`, which the void did not read (the
+window's timer did, since 0.114.0). And both sides looked BEFORE their waits and not after: a void that finished while
+the claim was still at its checks (the wallet's room, the sender's channel, the connection, for another provider's claim
+the reading of its invoice) was followed by the payment all the same; a claim that began while the cancel was on its
+way to LND was paid on a lock about to be gone.
+CAUSE 2 (a Lightning address' hold, found while repairing the first; since 0.75.2). For a wallet set to Payment holding
+"Off" the hold's timer fired at once — the cancel went out — and the delivery was started in the same turn. An OPEN wallet
+was paid, and the payer had the payment back. The rule of 0.152.2 ("served while it is open") had not reached this path.
+CAUSE 3 (both). What became of a payment LND still owned was looked for in the newest 100 payments only, and an error
+body from LND was read as an empty list: either was taken, after two minutes, for "there is none", and the hold was free
+to be cancelled. A stop of the adapter in the middle of a payment left no mark that one was under way.
+NOW: `cancelling` (push.js) and `lnurlpCancelling` (lij-adapter.js) hold the hashes whose cancel is on its way; each side
+looks at the other and takes its turn in one step, and looks again after every wait. A void while a claim is being paid
+is answered 409. `deliver_started_at` / `send_started_at` are written before a payment is sent; after a start, a marked
+record is treated as one LND owns until LND has answered. The list is walked to the record's own time (delegate.js's
+lookupPaymentByHash), and anything but a complete answer decides nothing. Where the box's key may not read the payment
+list, an address' hold whose delivery outran its time is no longer cancelled by the adapter; LND ends it. A wallet set to
+"Off" that is connected has 15 s for its delivery (the figure of 0.152.2); one that is away has nothing held, as before.
+NOT CHANGED: fees, limits, the routes and their fields, the two stores' forms (two marks more), the keys. READ AND LEFT
+AS THEY ARE: the cancels of merge.js, whole.js and offer-hold.js (each takes its turn in one step), delegate.js's void
+(under the chit's own lock), onchain-pay.js.
+LIMITS KNOWN AT RELEASE: a record that ended `paid_unsettled` stays so — nothing in LND can collect on a cancelled
+invoice. Tested against stand-ins for LND with a counted clock (hold-cancel.test.js, each check ends on what was paid
+out against what was collected; the files of 0.163.0 fail it). NOT SEEN: on a box.

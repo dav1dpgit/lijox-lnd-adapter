@@ -1,6 +1,6 @@
 # Running a LIJOX provider in Docker — the operator runbook
 
-Guide of 2026-12-31 · LIJOX Adapter 0.163.0 · LND (Terminus) 0.21.8, third build
+Guide of 2026-12-31 · LIJOX Adapter 0.163.1 · LND (Terminus) 0.21.8, third build
 
 For a Linux box that runs LND and Docker: a plain Ubuntu node, an Umbrel, a RaspiBlitz. Every command is in its own
 box, labelled with the machine it runs on. Nothing here overwrites a file on your box: a dated `.bak` copy comes
@@ -20,8 +20,7 @@ package (§2).
   first. §5 says what a good first start looks like and what to send back if it is not.
 - **The kit in the tags up to v0.163.0 does not start.** Its file list had stood at 0.110.0's while the adapter
   grew: an image built from any tag from v0.119.3 (at the latest) to v0.163.0 stops at start with "Cannot find
-  module". The corrected kit is on the main branch and in every tag after v0.163.0. §4a takes it from main for
-  v0.163.0.
+  module". The corrected kit is in every tag from v0.163.1 on.
 - **Two things a provider owes its wallets do not work under Docker yet** (§9): closing a wallet's channels when
   it comes back with only its 12 words (recover-close), and the lease. Both call `lncli`, and the image has none.
   If you want to offer either, use one of the other guides.
@@ -157,42 +156,30 @@ git -C /opt/lijox fetch --tags
 ```
 
 ```
-git -C /opt/lijox checkout v0.163.0
+git -C /opt/lijox checkout v0.163.1
 ```
 
 ```
 git -C /opt/lijox rev-parse --short HEAD
 ```
 
-It prints the id of the commit the tag names. GitHub's list of tags for the repository shows the same id beside `v0.163.0`.
+It prints the id of the commit the tag names. GitHub's list of tags for the repository shows the same id beside `v0.163.1`.
 
 ```
-sha256sum /opt/lijox/lij-adapter.js /opt/lijox/uptime-watch.js
+sha256sum /opt/lijox/lij-adapter.js /opt/lijox/push.js
 ```
 
-Open `/opt/lijox/RELEASES.md`, find the row `0.163.0`, and compare both hashes: they are the two files that row names. A file a row does not name keeps the hash of the last row that named it; check any other file against that row the same way. One mismatch = stop and ask.
-
-**For v0.163.0 only — the kit's own folder from main.** The Dockerfile in the tag v0.163.0 leaves out files the adapter needs (the head of this guide says why). Take the kit's folder, and nothing else, from the main branch — **[NODE]**:
-
-```
-git -C /opt/lijox checkout origin/main -- ops/docker
-```
-
-```
-git -C /opt/lijox status --short
-```
-
-Only files under `ops/docker/` are listed. The adapter's own files stay the tag's. From the first tag after v0.163.0 on, skip these two commands: the tag carries the corrected kit.
+Open `/opt/lijox/RELEASES.md`, find the row `0.163.1`, and compare both hashes: they are the two files that row names. A file a row does not name keeps the hash of the last row that named it; check any other file against that row the same way. One mismatch = stop and ask.
 
 ### 4b. Build the image
 
 **[NODE]** (a few minutes; it downloads the Node.js base image and the adapter's dependencies):
 
 ```
-docker build -f /opt/lijox/ops/docker/Dockerfile -t lijox-adapter:v0.163.0 /opt/lijox
+docker build -f /opt/lijox/ops/docker/Dockerfile -t lijox-adapter:v0.163.1 /opt/lijox
 ```
 
-The last line is `naming to docker.io/library/lijox-adapter:v0.163.0`. If `npm ci` fails inside the build, send back the last twenty lines; nothing is on your box yet.
+The last line is `naming to docker.io/library/lijox-adapter:v0.163.1`. If `npm ci` fails inside the build, send back the last twenty lines; nothing is on your box yet.
 
 ### 4c. The state folder
 
@@ -307,7 +294,7 @@ What a good first start prints, in order (Ctrl-C leaves the log; the adapter kee
 1. `[Doctor] LND REST reachable, macaroon accepted, node identity matches (03…).` — the baked key works and `NODE_PUBKEY` is right.
 2. `[Doctor] LND gRPC port reachable at localhost:10009.`
 3. `[Doctor] all checks passed.`
-4. The banner: `LIJOX Adapter v0.163.0`.
+4. The banner: `LIJOX Adapter v0.163.1`.
 5. `[Startup] LND connected: <alias> (N active channels, pubkey 03…)`
 6. `[Startup] HtlcInterceptor: subscribed` — the JIT path is live.
 7. `[Registry] no registry configured — running registry-free` (until §6c), or `[Registry] Registered at <registry>: { ok: true … }`.
@@ -681,7 +668,7 @@ git -C /opt/lijox rev-parse --short HEAD
 sha256sum /opt/lijox/<each file the new RELEASES.md row names>
 ```
 
-Compare with the row. If you skip releases, do the same for each row between your old version and the new one: a file a row does not name keeps the hash of the last row that named it. Read those rows first — they are the changelog. (To v0.163.0 only: the two commands at the end of §4a as well.)
+Compare with the row. If you skip releases, do the same for each row between your old version and the new one: a file a row does not name keeps the hash of the last row that named it. Read those rows first — they are the changelog.
 
 The compose file that came with the tag names the tag's own image. Check it, then build that image and start it:
 

@@ -1,6 +1,6 @@
 # LIJOX Adapter
 
-**Status: 0.163.0 (2026-12-29). Runs live on the author's two LND nodes and, since 2026-11-19, on an independent operator's Start9 node. No third-party audit.** Every release is an annotated git tag with each file's sha256 in `RELEASES.md`; the author's two nodes deploy a tag's files and compare their hashes to that table. `KNOWN-FINDINGS.md` records defects found in the field, with dates. `MACAROON.md` is the least-privilege LND macaroon recipe the adapter needs. This repository starts from a clean first commit; the private development history is not published.
+**Status: 0.163.1 (2026-12-31). Runs live on the author's two LND nodes and, since 2026-11-19, on an independent operator's Start9 node. No third-party audit.** Every release is an annotated git tag with each file's sha256 in `RELEASES.md`; the author's two nodes deploy a tag's files and compare their hashes to that table. `KNOWN-FINDINGS.md` records defects found in the field, with dates. `MACAROON.md` is the least-privilege LND macaroon recipe the adapter needs. This repository starts from a clean first commit; the private development history is not published.
 
 The standard the adapter implements is at [dav1dpgit/LIJOX](https://github.com/dav1dpgit/LIJOX); the wallet at [dav1dpgit/lightninginajar](https://github.com/dav1dpgit/lightninginajar).
 
@@ -75,7 +75,7 @@ WHAT YOU NEED BEFORE STARTING
 1. GET THE CODE — pinned to a release, verified
        git clone https://github.com/dav1dpgit/lijox-lnd-adapter && cd lijox-lnd-adapter
        git fetch --tags
-       git checkout v0.163.0         # the newest tag — the last row of RELEASES.md
+       git checkout v0.163.1         # the newest tag — the last row of RELEASES.md
    Verify integrity against that row (since 0.57.0 every row lists
    each file's own sha256; a file the row calls unchanged keeps the
    hash of the last row that named it):
@@ -200,6 +200,18 @@ WHAT YOU NEED BEFORE STARTING
      opens and before it pays, the adapter looks once more whether the
      payer's payment has been answered already. Nothing to set.
      MOVE TO 0.152.2 FROM ANY OLDER RELEASE.
+   - A held payment is either being paid on or being cancelled, never
+     both (0.163.1). A Push Key could be cancelled by its sender while
+     the same key was being paid out here; and a Lightning address of a
+     wallet set to Payment holding "Off" that was OPEN was paid while
+     the payer's payment was sent back. In both cases this box paid and
+     could not collect. Now a payment starts only when no cancel is on
+     its way, a cancel only when no payment is, and a stop of the
+     adapter in the middle of one is followed by asking LND what became
+     of it. To look for it on your own box: `grep -c paid_unsettled
+     push-registry.json lnurlp-registry.json` in the data folder; 0 and
+     0 is clean. Nothing to set, no key change.
+     MOVE TO 0.163.1 FROM ANY OLDER RELEASE.
    - Payment holding "Off" (0.152.2): a wallet set to Off has nothing
      held for it while it is away, and is served while it is open.
      Until 0.152.1 a payment that needs a new channel, on an invoice
