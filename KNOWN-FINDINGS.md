@@ -1866,3 +1866,17 @@ tagged in the public repository: 0.163.4 is the one to take.
 **0.163.4.** 0.163.3 with one comment in push.js shortened. Nothing the adapter does changes: lij-adapter.js is the
 file of 0.163.3, push.js differs from 0.163.3's in that one comment and nowhere else, and every test passes as it
 stood. NOT SEEN: on a box.
+
+**0.163.5.** The held parts: the block height from LND at every check, the adapter's own payment looked up by its hash.
+WHERE: the held parts of 0.114.0 (`jitInflight`), on the two rails of 0.163.2 — a first payment that opens a channel,
+and a payment replayed to a wallet that was away. NOW: at every check (every 15 s while a part is held) the adapter
+asks LND for the block height (`GET /v1/getinfo`) and looks its own payment up by its hash: LND's payment list is read
+backwards, page by page, with no date limit, until the hash is found or the start of the list is reached. A list that
+cannot be read decides nothing, and so does a payment LND does not list. A part whose record states a block limit
+(`auto_fail_height`) is sent back three blocks below that limit and by nothing else: at a check where LND gives no
+height the blocks decide nothing. The six hours apply only to a record that states no block limit. One check runs at a
+time; a check that LND leaves unanswered for two minutes does not keep the next one from starting, and what the next
+one has ended is not ended a second time. Nothing to set, no key change. lij-adapter.js alone differs from 0.163.4.
+Tested against a stand-in for LND alone, with a counted clock (own-payment-end.test.js, part E: the orders end on what
+was paid out against what was collected; the file of 0.163.4 fails it; 11 rules broken on purpose, each turns it red).
+NOT SEEN: on a box.

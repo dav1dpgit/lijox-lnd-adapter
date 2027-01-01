@@ -8,6 +8,9 @@
 //   B  the held parts (jitInflight): a wallet that answers late, in every order, by the clock and by the blocks
 //   C  the replay to a wallet that was away (trampolineForwardHeld): no payment of the adapter's own that ends too late
 //   D  the source: where the rule stands in the opening, and that it opens, pays and parks nothing
+//   E  (0.163.5) the held parts: the block height comes from LND at every check; the adapter's own payment is looked up
+//      by its hash on every page of LND's payment list; one check runs at a time. The stand-in is LND alone
+//      (/v1/getinfo gives the height, /v1/payments the list, paged as LND pages it); the clock is counted.
 const fs = require('fs');
 const src = fs.readFileSync(require('path').join(__dirname, 'lij-adapter.js'), 'utf8');
 let fails = 0;
@@ -40,17 +43,39 @@ const HELD = (() => { const a = src.indexOf('const jitInflight = new Map();'), b
 const X = 500000, HASH = 'ab'.repeat(32), PRE = 'cd'.repeat(32);
 const PARTS = [{ chan_id: '1', htlc_id: '7' }, { chan_id: '2', htlc_id: '9' }];
 function heldWorld() {
-  const W = { now: 1800000000000, tip: 982000, payments: [], writes: [] };
-  W.api = new Function('W', 'Date', 'console', 'Buffer', `
+  const W = { now: 1800000000000, tip: 982000, payments: [], writes: [], asked: [], listAnswer: null, listThrows: null, infoFails: false, silentOn: null, waiting: [] };
+  // THE STAND-IN LND. /v1/getinfo: the height (none when W.tip is zero; an error when W.infoFails). /v1/payments: the list,
+  // oldest first in W.payments, paged backwards by index as LND v0.21.8 pages it (reversed, max_payments, index_offset).
+  // W.silentOn = '/v1/payments': a request to that path gets no answer until W.answerAll() — the answer is then what
+  // LND holds at that moment. W.listThrows: the connection fails with that text. W.listAnswer: that body, as data.
+  W.answerAll = () => { const w = W.waiting; W.waiting = []; for (const f of w) f(); };
+  W.lnd = (p) => {
+    W.asked.push(p);
+    if (W.silentOn && p.startsWith(W.silentOn)) return new Promise((res, rej) => W.waiting.push(() => W.answer(p).then(res, rej)));
+    return W.answer(p);
+  };
+  W.answer = async (p) => {
+    if (p.startsWith('/v1/getinfo')) { if (W.infoFails) throw new Error('LND REST answer cut off (aborted)'); return W.tip > 0 ? { block_height: W.tip } : {}; }
+    if (!p.startsWith('/v1/payments?')) throw new Error('the stand-in LND has no answer for ' + p);
+    if (W.listThrows) throw new Error(W.listThrows);
+    if (W.listAnswer) return W.listAnswer;
+    const q = new URL('http://x' + p).searchParams; const max = Number(q.get('max_payments') || 100), off = Number(q.get('index_offset') || 0);
+    let all = W.payments.map((x, i) => Object.assign({ payment_index: String(i + 1) }, x));
+    if (off > 0) all = all.filter((x) => Number(x.payment_index) < off);
+    all = all.slice(-max);
+    return { payments: all, first_index_offset: all.length ? all[0].payment_index : '0', last_index_offset: all.length ? all[all.length - 1].payment_index : '0' };
+  };
+  W.api = new Function('W', 'Date', 'console', 'Buffer', 'REAL_LOOKUP', `
     const htlcInterceptor = { getCounters: () => ({ _lastWrite: (r) => W.writes.push(r) }) };
     const pendingHtlcsForOfflineWallets = new Map(), promiseByPaymentHash = new Map(), pendingJitBuys = new Map(), resolvedHtlcHashes = new Set();
     const SM = { emit() {} }, jitGuard = { settle() {}, fail() {} };
     const jitHeldPaid = () => {}, jitHeldFailed = () => {}, plRecord = () => {}, leaseTouch = () => {}, cancelHtlcWatchdog = () => {}, attemptJournalWrite = () => {};
     let trampolineForwardsSucceeded = 0, trampolineForwardsFailed = 0, offlineHtlcsSettled = 0, offlineHtlcsFailed = 0;
-    let currentBlockHeight = 0; const lndGet = async () => ({ payments: W.payments });
+    const lndGet = async (p) => W.lnd(String(p));
+    const lijDelegate = { _test: { lookupPaymentByHash: REAL_LOOKUP } };
     ${HELD}
-    return { park: (o) => { currentBlockHeight = W.tip; return jitInflightPark(o); }, tick: async () => { currentBlockHeight = W.tip; await jitInflightTick(); }, map: jitInflight };
-  `)(W, { now: () => W.now }, quiet, Buffer);
+    return { park: (o) => jitInflightPark(o), tick: () => jitInflightTick(), map: jitInflight };
+  `)(W, { now: () => W.now }, quiet, Buffer, require('./delegate.js')._test.lookupPaymentByHash);
   return W;
 }
 // one order: the part's auto_fail_height and the own payment's end, both as blocks above the tip at the start; then steps
@@ -87,11 +112,114 @@ async function partB() {
   r = await order({ autoFailIn: 100, ownEndsIn: 39, steps: [{ min: 970, blocks: 97 }] });
   check(!r.held && r.back === 2 && r.paid === 0, 'B8 … and 3 blocks below it they are sent back (LND would do so itself 3 blocks on)', fig(r));
   r = await order({ autoFailIn: 100, ownEndsIn: 39, tipKnown: false, steps: [{ min: 359 }] });
-  check(r.held && r.back === 0, 'B9 with no block height at all: held for 5 h 59 min', fig(r));
+  check(r.held && r.back === 0, 'B9 LND gives no block height: held for 5 h 59 min', fig(r));
   r = await order({ autoFailIn: 100, ownEndsIn: 39, tipKnown: false, steps: [{ min: 361 }] });
-  check(!r.held && r.back === 2, 'B10 … and sent back after six hours — the clock is the only measure left', fig(r));
+  check(r.held && r.back === 0, 'B10 … and STILL HELD after six hours: the part states its block limit, so the clock does not send it back (LND does so itself at that block)', fig(r));
+  r = await order({ autoFailIn: 100, ownEndsIn: 39, tipKnown: false, steps: [{ min: 361 }, { min: 1, wallet: 'takes' }] });
+  check(r.paid === X && r.collected === X && r.back === 0, 'B10b … and a wallet that takes the payment then: paid out AND collected', fig(r));
   r = await order({ autoFailIn: null, ownEndsIn: 39, steps: [{ min: 361, blocks: 36 }] });
   check(!r.held && r.back === 2, 'B11 a record that states no auto_fail_height: the six hours apply to it too', fig(r));
+}
+
+// ── E. the held parts: the height from LND at every check, the payment by its hash, one check at a time ──
+const settles = (W) => W.writes.filter((w) => w.action === 'SETTLE').length, backs = (W) => W.writes.filter((w) => w.action === 'FAIL').length;
+const asks = (W, path) => W.asked.filter((p) => p.startsWith(path)).length;
+function heldOne(autoFailIn) {
+  const W = heldWorld();
+  W.api.park({ hash: HASH, circuits: PARTS, forwardAmountMsat: X * 1000, autoFailHeight: W.tip + (autoFailIn || 100), why: 'hard timeout' });
+  W.payments = [{ payment_hash: HASH, status: 'IN_FLIGHT' }];
+  return W;
+}
+const TOOK = () => [{ payment_hash: HASH, status: 'SUCCEEDED', payment_preimage: PRE }];
+async function partE() {
+  // E1–E2: what LND is asked at a check
+  {
+    const W = heldOne();
+    await W.api.tick(); await W.api.tick();
+    check(asks(W, '/v1/getinfo') === 2, 'E1 two checks with a part held: LND is asked for the block height at each', JSON.stringify(W.asked.map((p) => p.slice(0, 14))));
+    const q = W.asked.find((p) => p.startsWith('/v1/payments?')) || '';
+    check(/reversed=true/.test(q) && /index_offset=/.test(q) && !/creation_date_start=/.test(q), 'E2 the payment list is asked for backwards, by page, with no date limit', q);
+  }
+  // E3: 700 payments made after the held one; the wallet has taken it
+  {
+    const W = heldOne(); const t = Math.floor(W.now / 1000);
+    W.payments = [{ payment_hash: HASH, status: 'SUCCEEDED', payment_preimage: PRE, creation_date: String(t) }];
+    for (let i = 0; i < 700; i++) W.payments.push({ payment_hash: (i + 1).toString(16).padStart(64, '0'), status: 'SUCCEEDED', creation_date: String(t + 1 + i) });
+    await W.api.tick();
+    check(settles(W) === PARTS.length && backs(W) === 0 && W.api.map.size === 0, 'E3 700 newer payments on LND\'s list: the payment the wallet took is found — both parts collected', settles(W) + ' settled, ' + backs(W) + ' sent back');
+    check(asks(W, '/v1/payments?') >= 2, 'E3b … on a later page of the list');
+  }
+  // E4: the payment began two hours earlier than the record (LND called it in flight), 700 payments ago
+  {
+    const W = heldWorld(); const t = Math.floor(W.now / 1000);
+    W.payments = [{ payment_hash: HASH, status: 'SUCCEEDED', payment_preimage: PRE, creation_date: String(t - 7200) }];
+    for (let i = 0; i < 700; i++) W.payments.push({ payment_hash: (i + 1).toString(16).padStart(64, '0'), status: 'SUCCEEDED', creation_date: String(t - 7100 + i * 10) });
+    W.api.park({ hash: HASH, circuits: PARTS, forwardAmountMsat: X * 1000, autoFailHeight: W.tip + 100, why: 'rejected as in flight: payment is in transition' });
+    await W.api.tick();
+    check(settles(W) === PARTS.length && backs(W) === 0 && W.api.map.size === 0, 'E4 a payment that began two hours before the record was made, 700 payments ago: found — both parts collected', settles(W) + ' settled, ' + backs(W) + ' sent back');
+  }
+  // E5–E6: the list cannot be read (an LND error answer, as data): nothing is decided; the blocks still decide
+  {
+    const W = heldOne(); const t0 = W.tip;
+    W.listAnswer = { code: 2, message: 'the RPC server is in the process of starting up, but not yet ready to accept calls', details: [] };
+    W.now += 361 * 60000; W.tip = t0 + 36; await W.api.tick();
+    check(W.api.map.size === 1 && W.writes.length === 0, 'E5 LND answers the list with an error, six hours on: nothing decided, the parts still held');
+    W.tip = t0 + 97; await W.api.tick();
+    check(W.api.map.size === 0 && backs(W) === 2, 'E6 … and 3 blocks below the part\'s auto_fail_height they are sent back');
+  }
+  // E7–E8: the height cannot be read at one check, six hours on
+  {
+    const W = heldOne(); const t0 = W.tip;
+    W.now += 361 * 60000; W.tip = t0 + 36; W.infoFails = true; await W.api.tick();
+    check(W.api.map.size === 1 && W.writes.length === 0, 'E7 the height cannot be read at one check, six hours on: the parts are still held');
+    W.infoFails = false; W.payments = TOOK(); await W.api.tick();
+    check(settles(W) === 2 && backs(W) === 0, 'E8 … and the wallet that takes the payment then is paid AND collected from');
+  }
+  // E9: two checks begun at the same moment
+  {
+    const W = heldOne();
+    const a = W.api.tick(), b = W.api.tick(); await a; await b;
+    check(asks(W, '/v1/getinfo') === 1, 'E9 two checks begun at the same moment: one runs (LND is asked for the height once)', String(asks(W, '/v1/getinfo')));
+    await W.api.tick();
+    check(asks(W, '/v1/getinfo') === 2, 'E9b … and the check after it runs');
+  }
+  // E10–E12: LND leaves the list request of one check unanswered; the wallet has taken the payment
+  {
+    const W = heldOne(); W.payments = TOOK(); W.silentOn = '/v1/payments';
+    const first = W.api.tick(); await new Promise((r) => setImmediate(r));
+    check(asks(W, '/v1/payments?') === 1 && W.writes.length === 0, 'E10 a check whose list request LND leaves unanswered: nothing decided yet');
+    W.silentOn = null; W.now += 119000; await W.api.tick();
+    check(asks(W, '/v1/getinfo') === 1 && W.writes.length === 0, 'E10b 1 min 59 s on: no second check has begun');
+    W.now += 2000; await W.api.tick();
+    check(settles(W) === 2 && backs(W) === 0 && W.api.map.size === 0, 'E11 2 min 1 s on: the next check runs — the wallet took the payment, both parts collected', settles(W) + ' settled');
+    W.answerAll(); await first;
+    check(settles(W) === 2 && backs(W) === 0, 'E12 … and when LND answers the first check at last, nothing is written a second time', settles(W) + ' settled, ' + backs(W) + ' sent back');
+  }
+  // E13: a connection error whose text holds the figures 403 (an LND REST port 8403) does not switch the look-up off
+  {
+    const W = heldOne(); W.listThrows = 'connect ECONNREFUSED 127.0.0.1:8403';
+    await W.api.tick();
+    W.listThrows = null; W.payments = TOOK(); await W.api.tick();
+    check(settles(W) === 2 && backs(W) === 0, 'E13 a connection error with the figures 403 in its text: the next check still looks the payment up — both parts collected', settles(W) + ' settled');
+  }
+  // E14: LND says the list is not in the macaroon: the look-up is off from then on, and the blocks still decide
+  {
+    const W = heldOne(); const t0 = W.tip;
+    W.listAnswer = { code: 7, message: 'permission denied', details: [] };
+    await W.api.tick(); const listAsks = asks(W, '/v1/payments?');
+    W.tip = t0 + 50; await W.api.tick();
+    check(asks(W, '/v1/payments?') === listAsks && W.api.map.size === 1, 'E14 LND answers "permission denied" for the list: the list is not asked for again, the parts stay held');
+    W.tip = t0 + 97; await W.api.tick();
+    check(backs(W) === 2 && W.api.map.size === 0, 'E14b … and 3 blocks below the part\'s auto_fail_height they are sent back');
+  }
+  // E15: LND does not list the payment (it has not taken the send yet); later it lists it, taken by the wallet
+  {
+    const W = heldOne(); W.payments = [];
+    await W.api.tick(); W.now += 361 * 60000; W.tip += 36; await W.api.tick();
+    check(W.api.map.size === 1 && W.writes.length === 0, 'E15 LND lists no payment with this hash, six hours on: nothing decided, the parts still held');
+    W.payments = TOOK(); await W.api.tick();
+    check(settles(W) === 2 && backs(W) === 0, 'E15b … and when LND lists it, taken by the wallet: both parts collected');
+  }
 }
 
 // ── C. the replay to a wallet that was away ──
@@ -147,13 +275,13 @@ function partD() {
   check(at < first('openJitChannel(') && at < first('sendToRouteV2Hard(') && at < first('jitReserveOk(') && at < first('isPeerConnected('), 'D4 it stands before the link check, the reserve check, the opening and the payment');
   check(/total_time_lock: parseInt\(req\.outgoing_expiry, 10\),/.test(OPEN) && /expiry: parseInt\(req\.outgoing_expiry, 10\),/.test(OPEN), 'D5 the payment the opening sends still ends at the block limit the rule was asked with (req.outgoing_expiry)');
   const TICK = lift(/async function jitInflightTick\(\) \{[\s\S]*?\n\}\n/, 'jitInflightTick');
-  check(/const outOfTime = !\(tip > 0 && rec\.auto_fail_height > 0\) && Date\.now\(\) - rec\.at > JIT_INFLIGHT_MAX_MS;/.test(TICK), 'D6 the six hours are asked only where the tip or the part\'s auto_fail_height cannot be read');
+  check(/const outOfTime = !\(rec\.auto_fail_height > 0\) && Date\.now\(\) - rec\.at > JIT_INFLIGHT_MAX_MS;/.test(TICK), 'D6 the six hours are asked only of a part that states no auto_fail_height');
   check(/row\('Guardrails', 'own payment ends before', 'LSPS2_OWN_PAYMENT_MIN_GAP_BLOCKS', OWN_PAYMENT_MIN_GAP_BLOCKS, 'blocks',/.test(src), 'D7 the Console\'s Settings show the distance');
   const uses = (src.match(/ownPaymentEndsTooLate\(/g) || []).length;
   check(uses === 3, 'D8 the rule is named three times in the source: its definition, the opening, the replay (' + uses + ')');
 }
 
-partB().then(partC).then(partD).catch((e) => { fails++; console.log('FAIL · threw: ' + (e && e.stack || e)); }).then(() => {
-  console.log(fails ? `\nFAILED: ${fails}` : '\nPASS · own-payment-end (A1–A9, B1–B11, C1–C8, D1–D8)');
+partB().then(partE).then(partC).then(partD).catch((e) => { fails++; console.log('FAIL · threw: ' + (e && e.stack || e)); }).then(() => {
+  console.log(fails ? `\nFAILED: ${fails}` : '\nPASS · own-payment-end (A1–A9, B1–B11, C1–C8, D1–D8, E1–E15)');
   process.exit(fails ? 1 : 0);
 });

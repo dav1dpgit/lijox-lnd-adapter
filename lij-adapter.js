@@ -5627,7 +5627,7 @@ function ownPaymentEndsTooLate(ownEndHeight, autoFailHeight) {
 // its own whose end lies under OWN_PAYMENT_MIN_GAP_BLOCKS below the auto_fail_height.
 const jitInflight = new Map();   // payment hash → { circuits, promise, scidHex, guardCp, forwardAmountMsat, auto_fail_height, at, kind, held, why }
 const JIT_INFLIGHT_HEADROOM_BLOCKS = 3;
-const JIT_INFLIGHT_MAX_MS = 6 * 3600 * 1000;   // with no tip at all: six hours, then FAIL
+const JIT_INFLIGHT_MAX_MS = 6 * 3600 * 1000;   // a record that states no block limit: six hours, then FAIL
 let jitListPaymentsBlind = false;
 function jitInflightPark(o) {
   const circuits = [];
@@ -5693,28 +5693,42 @@ function jitInflightFail(rec, reason, tellGuard) {
   }
   jitInflightClear(rec);
 }
+// 0.163.5: at every check the block height is read from LND (GET /v1/getinfo) and the adapter's own payment is looked
+// up by its hash: LND's payment list is read backwards, page by page, until the hash is found or the start of the list
+// is reached (delegate.js lookupPaymentByHash, with no date limit). A list that cannot be read decides nothing. A
+// record that states a block limit (auto_fail_height) is ended by the blocks alone — when the height cannot be read at
+// a check, the blocks decide nothing at that check; the six hours apply only to a record that states none. One check
+// runs at a time; a check that LND has left unanswered for two minutes does not keep the next one from starting, and
+// a record that another check has ended in the meantime is left alone.
+const JIT_INFLIGHT_CHECK_MAX_MS = 120000;
+let jitInflightCheckSince = 0;   // when the check that is under way began (0: none is)
 async function jitInflightTick() {
   if (!jitInflight.size) return;
-  let payments = null;
-  if (!jitListPaymentsBlind) {
-    try {
-      const r = await lndGet('/v1/payments?include_incomplete=true&reversed=true&max_payments=200');
-      if (r && /permission/i.test(String(r.message || ''))) { jitListPaymentsBlind = true; console.warn('[LSPS2] 0.114.0: in-flight truth unavailable — ListPayments is not in this macaroon; parked inbounds FAIL at their block deadline'); }
-      else payments = (r && r.payments) || null;
-    } catch (e) { if (/permission|403|401/i.test(e.message)) { jitListPaymentsBlind = true; console.warn('[LSPS2] 0.114.0: in-flight truth unavailable — ListPayments is not in this macaroon; parked inbounds FAIL at their block deadline'); } }
-  }
-  for (const rec of [...jitInflight.values()]) {
-    const pay = payments ? payments.find((x) => String(x.payment_hash || '').toLowerCase() === rec.hash) : null;
-    if (pay && pay.status === 'SUCCEEDED' && /^[0-9a-f]{64}$/i.test(String(pay.payment_preimage || ''))) { jitInflightSettle(rec, String(pay.payment_preimage).toLowerCase()); continue; }
-    if (pay && pay.status === 'FAILED') { jitInflightFail(rec, 'FAILED: ' + String(pay.failure_reason || 'FAILED'), true); continue; }
-    const tip = currentBlockHeight || 0;
-    const outOfBlocks = tip > 0 && rec.auto_fail_height > 0 && tip >= rec.auto_fail_height - JIT_INFLIGHT_HEADROOM_BLOCKS;
-    const outOfTime = !(tip > 0 && rec.auto_fail_height > 0) && Date.now() - rec.at > JIT_INFLIGHT_MAX_MS;   // 0.163.2: only where the blocks cannot be read
-    if (outOfBlocks || outOfTime) {
-      console.error(`[LSPS2] 0.114.0: inner payment for ${rec.hash.slice(0,16)}… still LND's at the inbound's deadline (${outOfBlocks ? 'block ' + tip + ' of ' + rec.auto_fail_height : '6 h'}) — FAILing the inbound; if the inner settles later the wallet is paid from this node's balance: MANUAL ATTENTION hash=${rec.hash}`);
-      jitInflightFail(rec, 'deadline: inner still in flight', false);
+  if (jitInflightCheckSince && Date.now() - jitInflightCheckSince < JIT_INFLIGHT_CHECK_MAX_MS) return;
+  jitInflightCheckSince = Date.now();
+  try {
+    let tip = 0;
+    try { const info = await lndGet('/v1/getinfo'); tip = parseInt(info && info.block_height, 10) || 0; } catch (_) { tip = 0; }
+    for (const rec of [...jitInflight.values()]) {
+      let pay = null;
+      if (!jitListPaymentsBlind) {
+        let look;
+        try { look = await lijDelegate._test.lookupPaymentByHash((_m, p) => lndGet(p), rec.hash, 0); }
+        catch (e) { look = { unknown: String((e && e.message) || e) }; }
+        if (look && look.found) pay = look.found;
+        else if (look && look.unknown && /permission/i.test(look.unknown)) { jitListPaymentsBlind = true; console.warn('[LSPS2] 0.114.0: in-flight truth unavailable — ListPayments is not in this macaroon; parked inbounds FAIL at their block deadline'); }
+      }
+      if (jitInflight.get(rec.hash) !== rec) continue;   // another check ended this record while LND was being asked
+      if (pay && pay.status === 'SUCCEEDED' && /^[0-9a-f]{64}$/i.test(String(pay.payment_preimage || ''))) { jitInflightSettle(rec, String(pay.payment_preimage).toLowerCase()); continue; }
+      if (pay && pay.status === 'FAILED') { jitInflightFail(rec, 'FAILED: ' + String(pay.failure_reason || 'FAILED'), true); continue; }
+      const outOfBlocks = tip > 0 && rec.auto_fail_height > 0 && tip >= rec.auto_fail_height - JIT_INFLIGHT_HEADROOM_BLOCKS;
+      const outOfTime = !(rec.auto_fail_height > 0) && Date.now() - rec.at > JIT_INFLIGHT_MAX_MS;   // 0.163.5: only a record that states no block limit
+      if (outOfBlocks || outOfTime) {
+        console.error(`[LSPS2] 0.114.0: inner payment for ${rec.hash.slice(0,16)}… still LND's at the inbound's deadline (${outOfBlocks ? 'block ' + tip + ' of ' + rec.auto_fail_height : '6 h'}) — FAILing the inbound; if the inner settles later the wallet is paid from this node's balance: MANUAL ATTENTION hash=${rec.hash}`);
+        jitInflightFail(rec, 'deadline: inner still in flight', false);
+      }
     }
-  }
+  } finally { jitInflightCheckSince = 0; }
 }
 setInterval(() => { jitInflightTick().catch((e) => console.error(`[LSPS2] 0.114.0 probe error: ${e.message}`)); }, 15000).unref();
 
