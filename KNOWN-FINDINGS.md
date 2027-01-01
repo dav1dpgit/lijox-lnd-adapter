@@ -1845,3 +1845,24 @@ an unanswered payment on-chain) were not re-read for this release; 34 is the aut
 whose route leaves fewer than 34 blocks is refused where it was served before. Tested against stand-ins for LND with a
 counted clock and counted blocks (own-payment-end.test.js, part B ends every order on what was paid out against what was
 collected; the file of 0.163.1 fails it). NOT SEEN: on a box.
+
+**0.163.3.** Push Key is off unless the provider turns it on. DECIDED on 2026-12-31, the day of 0.163.1 and 0.163.2.
+NOW: one setting, `PUSH_KEY_ENABLED`, off unless it reads `true`. Off: a quote, a lock, the receivable answer, a claim
+and a delivery asked by another provider's wallet are each refused where they come in (`push_key_off`, HTTP 409),
+before LND is asked anything and before the registry is written. The Push Key part of the provider's record says it
+neither locks nor delivers, in the fields it already had (no new field). The start writes one line that says OFF; the
+Console's Settings show the setting.
+WHAT IS UNDER WAY RUNS TO ITS END: a locked key goes back to its sender when its window ends or when the sender
+cancels it; a delivery in flight is asked of LND and collected; a claim the other provider already paid is delivered;
+status, claim-status and the note stay readable. A key that was locked and not yet claimed when the switch goes off
+can no longer be claimed: it goes back to its sender.
+NOT CHANGED: how any payment is made — the switch only refuses; fees, limits, routes, the stores, the keys.
+LIMITS KNOWN AT RELEASE: a wallet does not read the record's Push Key fields yet: with the rail off its Push Key send
+stops at the quote, and a claim at such a provider is refused in the provider's words. The setting stays off until a
+release says to turn it on. Tested against stand-ins for LND with a counted clock (push-key-off.test.js: every money
+check ends on what was paid out against what was collected; the files of 0.163.2 fail it). NOT SEEN: on a box. Not
+tagged in the public repository: 0.163.4 is the one to take.
+
+**0.163.4.** 0.163.3 with one comment in push.js shortened. Nothing the adapter does changes: lij-adapter.js is the
+file of 0.163.3, push.js differs from 0.163.3's in that one comment and nowhere else, and every test passes as it
+stood. NOT SEEN: on a box.

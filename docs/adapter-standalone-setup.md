@@ -1,6 +1,6 @@
 # From zero to a listed LIJOX provider — any LND node
 
-Guide of 2026-12-31 · LIJOX Adapter 0.163.2 · LND (Terminus) 0.21.8, third build
+Guide of 2026-12-31 · LIJOX Adapter 0.163.4 · LND (Terminus) 0.21.8, third build
 
 For a plain Linux box that runs LND under systemd, without Docker. An LND node you already run becomes a Lightning service provider that any LiJ-class wallet can pick from the registry. Nothing here needs permission from anyone. Budget: an afternoon if the node and a domain exist; add an hour for the optional clearnet relay.
 
@@ -176,20 +176,20 @@ git -C ~/lijox-adapter fetch --tags
 ```
 
 ```
-git -C ~/lijox-adapter checkout v0.163.2
+git -C ~/lijox-adapter checkout v0.163.4
 ```
 
 ```
 git -C ~/lijox-adapter rev-parse --short HEAD
 ```
 
-It prints the id of the commit the tag names. GitHub's list of tags for the repository shows the same id beside `v0.163.2`.
+It prints the id of the commit the tag names. GitHub's list of tags for the repository shows the same id beside `v0.163.4`.
 
 ```
 cd ~/lijox-adapter && sha256sum lij-adapter.js push.js
 ```
 
-Open `~/lijox-adapter/RELEASES.md`, find the row `0.163.2`, and compare both hashes: they are the two files that row names. A file a row does not name keeps the hash of the last row that named it; check any other file against that row the same way. One mismatch: stop and ask.
+Open `~/lijox-adapter/RELEASES.md`, find the row `0.163.4`, and compare both hashes: they are the two files that row names. A file a row does not name keeps the hash of the last row that named it; check any other file against that row the same way. One mismatch: stop and ask.
 
 ```
 cd ~/lijox-adapter && npm ci
@@ -314,7 +314,7 @@ sudo systemctl enable --now lijox-adapter
 sudo journalctl -u lijox-adapter -n 150 --no-pager
 ```
 
-What a good start prints, among other lines: `[Doctor] all checks passed.`, the banner `LIJOX Adapter v0.163.2`, `[Startup] LND connected: <alias> …`, `[Startup] HtlcInterceptor: subscribed`, `[Registry] no registry configured — running registry-free` (until §8), `[Startup] HTTP API listening on port 7000`.
+What a good start prints, among other lines: `[Doctor] all checks passed.`, the banner `LIJOX Adapter v0.163.4`, `[Startup] LND connected: <alias> …`, `[Startup] HtlcInterceptor: subscribed`, `[Registry] no registry configured — running registry-free` (until §8), `[Startup] HTTP API listening on port 7000`.
 
 The repository's `lijox-adapter.service` and the README's step 6 are another layout: a user of its own, the code under `/opt`, the settings under `/etc`, and a locked-down unit with a watchdog. With it, the lease and recover-close (a wallet back with only its 12 words asks you to close its channels) need `lncli` to work for that user, and that user must be able to read LND's `tls.cert`. In the home-folder layout above, both work as they stand.
 
@@ -366,7 +366,7 @@ Then the real test: in a LiJ wallet, *Connections → Switch LSP* → pick your 
 
 ## 9. Operating it
 
-**Updating the adapter, to 0.163.2.** Your `.env` and the data files beside the code are not touched: git does not track them. Read the rows of `RELEASES.md` between your version and the new one first — they are the changelog.
+**Updating the adapter, to 0.163.4.** Your `.env` and the data files beside the code are not touched: git does not track them. Read the rows of `RELEASES.md` between your version and the new one first — they are the changelog.
 
 ```
 cp -p ~/lijox-adapter/.env ~/lijox-adapter/.env.bak-$(date +%F)
@@ -377,7 +377,7 @@ git -C ~/lijox-adapter fetch --tags
 ```
 
 ```
-git -C ~/lijox-adapter checkout v0.163.2
+git -C ~/lijox-adapter checkout v0.163.4
 ```
 
 ```
@@ -388,7 +388,7 @@ git -C ~/lijox-adapter rev-parse --short HEAD
 cd ~/lijox-adapter && sha256sum lij-adapter.js push.js
 ```
 
-Compare with the row `0.163.2` in `~/lijox-adapter/RELEASES.md`. If you skip releases, do the same for the files each row between names: a file a row does not name keeps the hash of the last row that named it. One mismatch: stop.
+Compare with the row `0.163.4` in `~/lijox-adapter/RELEASES.md`. If you skip releases, do the same for the files each row between names: a file a row does not name keeps the hash of the last row that named it. One mismatch: stop.
 
 ```
 sudo systemctl restart lijox-adapter
@@ -398,7 +398,7 @@ sudo systemctl restart lijox-adapter
 sudo journalctl -u lijox-adapter -n 150 --no-pager
 ```
 
-The journal says `[Doctor] all checks passed.` and the banner reads `LIJOX Adapter v0.163.2`. Never run from `main`. A key baked at 0.147.1 or later (42 rights) is today's key: no release up to 0.163.2 adds a right. An older key: run the helper of §3 again, then restart. A later release: the same commands with its tag and the files its row names.
+The journal says `[Doctor] all checks passed.` and the banner reads `LIJOX Adapter v0.163.4`. Never run from `main`. A key baked at 0.147.1 or later (42 rights) is today's key: no release up to 0.163.4 adds a right. An older key: run the helper of §3 again, then restart. A later release: the same commands with its tag and the files its row names.
 
 **Updating LND.** Stay on LND 0.21.8 (§1). A newer build of LND (Terminus) for 0.21.8: §1 again from step 2 with the new file's name and hash, and a new name for the copies in step 6.
 

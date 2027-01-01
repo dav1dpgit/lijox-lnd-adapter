@@ -111,7 +111,7 @@ const keep = setInterval(() => {}, 1000);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lij-f3a2-'));
   const logs = []; const log = (m) => logs.push(String(m));
   const pushRail = createPushRail({ dataDir: dir, lndGet: async () => ({}), lndPost: async () => ({}), deliverToWallet: async () => ({ ok: false }), isPeerConnected: async () => true, sendWakePush: async () => {},
-    authOk: (req) => A.authOk(req), buildPublicHints: async () => [], plRecord() {}, leaseTouch() {}, touchWalletActive() {}, localPubkey: () => '02' + 'cc'.repeat(32), log, env: {},
+    authOk: (req) => A.authOk(req), buildPublicHints: async () => [], plRecord() {}, leaseTouch() {}, touchWalletActive() {}, localPubkey: () => '02' + 'cc'.repeat(32), log, env: { PUSH_KEY_ENABLED: 'true' } /* 0.163.3 */,
     walletReceivable: async (pk, msat) => { st.rx.push(pk.slice(0, 4) + '|' + msat); return { ok: true, mode: 'channel', fee_msat: '0', receivable_msat: '900000000' }; },
     proofCheck: (f, a, c, r) => A.lnurlpAuthCheck(f, a, c, r) });
   // the on-chain rail, real, on onchain-pay.test.js's own stand-ins

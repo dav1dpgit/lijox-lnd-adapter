@@ -104,7 +104,7 @@ const deps = {
   senderHtlc: async () => senderLock,   // 0.113.0 (5)
   buildPublicHints: async () => [{ hop_hints: [{ node_id: FAR }] }],
   plRecord: (kind, f) => pl.push({ kind, ...f }), leaseTouch: () => {}, touchWalletActive: () => {},
-  localPubkey: () => LOCAL, log: () => {}, env: {}, now: () => clock, timers,
+  localPubkey: () => LOCAL, log: () => {}, env: { PUSH_KEY_ENABLED: 'true' } /* 0.163.3: the rail is off unless switched on */, now: () => clock, timers,
   walletReceivable: async (pk, msat) => { rxAsked.push({ pk, msat: String(msat) }); return rxAnswer; },
 };
 const rail = createPushRail(deps);
@@ -402,7 +402,7 @@ const nowS = () => Math.floor(clock / 1000);
   check(r.status === 200 && r.data.status === 'taken' && wakes.length === wW + 1 && wakes[wW].kind === 'push_taken', 'the lock back on an open channel (the sender merely offline): delivered, TAKEN, the sender woken');
   check(wakes[wW].ms === (900_576 - 900_100 - 10) * 600 * 1000, '0.133.4: the time to open counts to the margin the adapter gives for the running LND (10 on LND 0.20) — not to a fixed figure');
   // 0.113.0 (3): the hold fee is a box setting inside the lock's fee — per million of the amount per day of the window
-  const rail3 = createPushRail(Object.assign({}, deps, { dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'push3-')), env: { PUSH_HOLD_FEE_PPM_PER_DAY: '100' } }));
+  const rail3 = createPushRail(Object.assign({}, deps, { dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'push3-')), env: { PUSH_KEY_ENABLED: 'true', PUSH_HOLD_FEE_PPM_PER_DAY: '100' } }));
   check(rail3.holdFeeMsat(20_000_000, 72 * 3600) === 6000, 'hold fee 100 ppm/day: 20,000 sats × 100/1e6 × 3 days = 6 sats');
   check(rail3.feeMsat(20_000_000, 72 * 3600) === 41_000 + 6000, 'the lock\'s fee = base + ppm + the hold fee');
   check(rail3.feeMsat(20_000_000, 600) === 41_000 + 2000, 'a 10-minute window counts as one day');

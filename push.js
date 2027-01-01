@@ -55,6 +55,7 @@
 //           pattern); the window's end does the same by itself (and the timelock would anyway).
 //   STATUS  public, by hash: the sender's row and the claim page read it.
 // Records persist in DATA_DIR/push-registry.json; watchers resume at boot.
+// 0.163.3 (2026-12-31): ONE SWITCH FOR THE WHOLE RAIL, OFF UNLESS PUSH_KEY_ENABLED=true — see ENABLED below.
 'use strict';
 
 const fs = require('fs');
@@ -89,6 +90,15 @@ function createPushRail(deps) {
   const DEFAULT_WINDOW_S = 72 * 3600;
   const MIN_AMOUNT_SATS = int(env.PUSH_MIN_SATS, 100);
   const MAX_AMOUNT_SATS = int(env.PUSH_MAX_SATS, 5_000_000);
+  // 0.163.3 (2026-12-31 — DP 21:55 "for now we disable all pushkeys at the adapter level", 21:59 "Agreed … Go"): ONE SWITCH
+  // FOR THE WHOLE RAIL, OFF UNLESS PUSH_KEY_ENABLED=true. Off: no quote, no lock, no receivable answer, no claim and no
+  // delivery asked by another provider's wallet. Each of the five is refused where it comes in (push_key_off), before
+  // anything is asked of LND or written to the registry. What is already under way runs to its end as before: a locked
+  // key goes back to its sender when its window ends or when the sender cancels it (void); a delivery in flight is
+  // probed and collected; a claim the other provider already paid is delivered; status, claim-status and the note
+  // stay readable. The switch changes no payment: it only refuses.
+  const ENABLED = String(env.PUSH_KEY_ENABLED || 'false').trim().toLowerCase() === 'true';
+  const OFF = () => ({ ok: false, error: 'push_key_off', reason: 'Push Key is switched off on this provider' });
   const WINDOW_MIN_S = 600, WINDOW_MAX_S = 7 * 24 * 3600;
   const LOCK_INVOICE_LIFE_S = 1200;          // the sender pays within seconds; an unpaid lock dies in 20 min
   const CLAIM_HOLD_MS = int(env.PUSH_CLAIM_HOLD_MS, 15 * 60 * 1000);   // the recipient is claiming now
@@ -164,7 +174,8 @@ function createPushRail(deps) {
       let a; try { a = await r.call(); } catch (e) { a = { message: String(e.message || e) }; }
       if (isPermErr(a)) missing.push(r.uri);
     }
-    capability.cross_provider = missing.length === 0; capability.missing_rpcs = missing;
+    capability.cross_provider = ENABLED && missing.length === 0;   // 0.163.3: never while the rail is off
+    capability.missing_rpcs = missing;
     try { const a = await DELETE_RPC.call(); capability.delete_canceled = !isPermErr(a); if (!capability.delete_canceled) log('[PUSH-KEY] key probe: the macaroon lacks ' + DELETE_RPC.uri + ' — a burned claim\'s hash stays unclaimable here until the key is re-baked (MACAROON.md, 0.116.0)'); } catch (_) {}   // 0.116.0 (F6)
     if (missing.length) log(`[PUSH-KEY] THIS KEY CANNOT PASS A PUSH KEY TO ANOTHER PROVIDER (nor verify a void): the macaroon lacks ${missing.join(', ')} — re-bake with bake-permissions-nodelegate.json (0.83.1) or the full recipe; same-provider pushes still work`);
     else log('[PUSH-KEY] key probe: this provider can hold, deliver across providers and verify voids');
@@ -518,6 +529,7 @@ function createPushRail(deps) {
     const j = (data, status = 200) => { jsonResponse(res, data, status); return true; };
 
     if (method === 'GET' && pathname === '/push/quote') {
+      if (!ENABLED) return j(OFF(), 409);   // 0.163.3: the rail is switched off — refused before anything else
       // the sender's confirmation reads this before locking: amount + this provider's delivery fee
       const q = new URL(req.url || '', 'http://lsp.local').searchParams;
       const amountSats = Number(q.get('amount_sats'));
@@ -548,6 +560,7 @@ function createPushRail(deps) {
     // 0.83.0: can this wallet take N sats from this provider right now, and at what fee? The claim sheet
     // asks before the tap; /push/claim asks again before it mints or delivers. The deliverToWallet law.
     if (method === 'GET' && pathname === '/push/receivable') {
+      if (!ENABLED) return j(OFF(), 409);   // 0.163.3: the rail is switched off — refused before anything else
       if (!authOk(req)) return j({ ok: false, error: 'auth' }, 401);
       const q = new URL(req.url || '', 'http://lsp.local').searchParams;
       const pk = String(q.get('client_pubkey') || '').toLowerCase();
@@ -580,6 +593,7 @@ function createPushRail(deps) {
     { const _m = pathname === '/push/lock' ? 'lijox.push_lock' : pathname === '/push/void' ? 'lijox.push_void' : pathname === '/push/claim' ? 'lijox.push_claim' : null; if (_m) { try { webSeen(body, pk, _m); } catch (_) {} } }
 
     if (pathname === '/push/lock') {
+      if (!ENABLED) return j(OFF(), 409);   // 0.163.3: the rail is switched off — refused before anything else
       if (!authOk(req)) return j({ ok: false, error: 'auth' }, 401);
       const amountSats = Number(body.amount_sats);
       const expiry = Number(body.expiry);
@@ -632,6 +646,7 @@ function createPushRail(deps) {
     }
 
     if (pathname === '/push/claim') {
+      if (!ENABLED) return j(OFF(), 409);   // 0.163.3: the rail is switched off — refused before anything else
       if (!authOk(req)) return j({ ok: false, error: 'auth' }, 401);
       const secret = String(body.secret || '').toLowerCase();
       if (!isHex(secret, 64)) return j({ ok: false, error: 'secret required' }, 400);
@@ -699,6 +714,7 @@ function createPushRail(deps) {
     }
 
     if (pathname === '/push/deliver') {
+      if (!ENABLED) return j(OFF(), 409);   // 0.163.3: the rail is switched off — refused before anything else
       if (!authOk(req)) return j({ ok: false, error: 'auth' }, 401);
       const rec = reg.out[hash];
       if (!rec) return j({ ok: false, error: 'unknown' }, 404);
@@ -718,6 +734,7 @@ function createPushRail(deps) {
   }
 
   function bootResume() {
+    if (!ENABLED) log('[PUSH-KEY] OFF on this provider (PUSH_KEY_ENABLED is not true): no new key, no claim and no payout to another provider — what is under way runs to its end');   // 0.163.3
     probeKey().catch((e) => log(`[PUSH-KEY] key probe failed: ${e.message}`));   // 0.83.1: the holder's key, checked once per boot
     let n = 0;
     // 0.163.1: a send was under way when this process last ended; LND may still own it — LND is asked, and nothing is cancelled before it has answered
@@ -731,8 +748,8 @@ function createPushRail(deps) {
     const o = Object.values(reg.out), i = Object.values(reg.in);
     return { locked: o.filter((r) => r.status === 'locked').length, taken: o.filter((r) => r.status === 'taken').length, returned: o.filter((r) => r.status === 'returned' || r.status === 'void').length, claims_open: i.filter((r) => r.status === 'reserved' || r.status === 'accepted').length };
   }
-  const settings = () => ({ fee_base_msat: FEE_BASE_MSAT, fee_ppm: FEE_PPM, hold_fee_ppm_per_day: HOLD_FEE_PPM_PER_DAY, cltv_margin_blocks: CLTV_MARGIN_BLOCKS, min_sats: MIN_AMOUNT_SATS, max_sats: MAX_AMOUNT_SATS, window_max_s: WINDOW_MAX_S });
-  const capability = { holder: true, claim: true, window_max_s: WINDOW_MAX_S, fee_base_msat: FEE_BASE_MSAT, fee_ppm: FEE_PPM, cross_provider: true, missing_rpcs: [], sealed_note: true };   // 0.83.1: cross_provider set by probeKey at boot; 0.85.0: sealed_note
+  const settings = () => ({ enabled: ENABLED, fee_base_msat: FEE_BASE_MSAT, fee_ppm: FEE_PPM, hold_fee_ppm_per_day: HOLD_FEE_PPM_PER_DAY, cltv_margin_blocks: CLTV_MARGIN_BLOCKS, min_sats: MIN_AMOUNT_SATS, max_sats: MAX_AMOUNT_SATS, window_max_s: WINDOW_MAX_S });
+  const capability = { holder: ENABLED, claim: ENABLED, window_max_s: WINDOW_MAX_S, fee_base_msat: FEE_BASE_MSAT, fee_ppm: FEE_PPM, cross_provider: ENABLED, missing_rpcs: [], sealed_note: true };   // 0.163.3: holder, claim and cross_provider are false while the rail is off (no new field: the registry record keeps its shape)   // 0.83.1: cross_provider set by probeKey at boot; 0.85.0: sealed_note
 
   return { handle, bootResume, summary, settings, capability, feeMsat, holdFeeMsat, blocksFor, probeKey, pruneNotes, _reg: () => reg, _tickOut: watchOut, _tickIn: watchIn };
 }

@@ -127,7 +127,7 @@ const keep = setInterval(() => {}, 1000);
     return {};
   };
   const pushRail = createPushRail({ dataDir: dir, lndGet: async () => ({ state: 'OPEN' }), lndPost, deliverToWallet: async () => ({ ok: false }), isPeerConnected: async () => true, sendWakePush: async () => {},
-    authOk: (req) => A.authOk(req), buildPublicHints: async () => [], plRecord() {}, leaseTouch() {}, touchWalletActive() {}, localPubkey: () => '02' + 'cc'.repeat(32), log, env: {}, timers: { set: () => ({}), clear() {} },
+    authOk: (req) => A.authOk(req), buildPublicHints: async () => [], plRecord() {}, leaseTouch() {}, touchWalletActive() {}, localPubkey: () => '02' + 'cc'.repeat(32), log, env: { PUSH_KEY_ENABLED: 'true' } /* 0.163.3 */, timers: { set: () => ({}), clear() {} },
     proofCheck: (f, a, c, r) => A.lnurlpAuthCheck(f, a, c, r), carry: (req, fields) => lib.carry(req, fields), webSeen });
   const fLnd = liftFrom(tsrc, 'function makeLnd() {'), fCore = liftFrom(tsrc, 'function makeCore() {'), fNt = liftFrom(tsrc, 'function makeNotifiers() {'), fTm = liftFrom(tsrc, 'const manualTimers = () =>', '\n');
   const S2 = new Function('btc', 'crypto', 'sha256Hex', [fLnd, fCore, fNt, fTm].join('\n') + '\nreturn { makeLnd, makeCore, makeNotifiers, manualTimers };')(btc, crypto, sha256Hex);

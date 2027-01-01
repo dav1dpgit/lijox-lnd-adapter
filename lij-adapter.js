@@ -7859,6 +7859,7 @@ function settingsReport() {
     row('Offline hold', 'hold for offline wallets', 'LSPS2_OFFLINE_HOLD_ENABLED', OFFLINE_HOLD_ENABLED, '', 'on by default (0.80.0) — the wallet\'s Privacy dial picks its window, Off included; false here fails every offline send at once'),
     row('Offline hold', 'ceiling', 'LSPS2_OFFLINE_HOLD_CAP_MS', OFFLINE_HOLD_CAP_MS, 'ms', Math.round(OFFLINE_HOLD_CAP_MS / 60000) + ' min — the most a wallet\'s dial can ask for'),
     row('Offline hold', 'CLTV headroom', 'LSPS2_OFFLINE_MIN_HEADROOM_BLOCKS', OFFLINE_MIN_HEADROOM_BLOCKS, 'blocks', 'the least room an HTLC must have left to be held at all'),
+    row('Push Key', 'offered', 'PUSH_KEY_ENABLED', pushRail.settings().enabled ? 'true' : 'false', '', 'off unless true (0.163.3) — false refuses a new key, a claim and a payout through another provider; what is under way runs to its end'),
     row('Push Key', 'delivery fee base', 'PUSH_DELIVERY_FEE_BASE_MSAT', pushRail.settings().fee_base_msat, 'msat', 'the sender pays it on top of the amount; kept whether or not a route costs it (0.82.0)'),
     row('Push Key', 'delivery fee', 'PUSH_DELIVERY_FEE_PPM', pushRail.settings().fee_ppm, 'ppm', 'of the amount — the ceiling a cross-provider delivery may spend'),
     row('Push Key', 'timelock margin', 'PUSH_CLTV_MARGIN_BLOCKS', pushRail.settings().cltv_margin_blocks, 'blocks', 'added to the window\'s blocks on the lock invoice — 144 by default since 0.113.0 (about a day for the sender to come online after a last-minute take)'),

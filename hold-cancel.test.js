@@ -40,7 +40,7 @@ function box(o = {}) {
     throw new Error('unexpected POST ' + p);
   };
   b.deliver = async ({ amountMsat }) => { b.sends++; await at('pay'); if (o.attempt) { const r = o.attempt(b); if (r) return r; } b.paid += Number(amountMsat) / 1000; return { kind: 'attempt', attempt: { status: 'SUCCEEDED', preimage: b.pre }, innerMsat: String(amountMsat), feeMsat: 0n, chan: {} }; };
-  b.rail = createPushRail({ dataDir: b.dir, env: {}, now: () => b.clock, timers: b.timers, log: (m) => b.logs.push(m), localPubkey: () => LSP, lndGet: b.lndGet, lndPost: b.lndPost, deliverToWallet: b.deliver,
+  b.rail = createPushRail({ dataDir: b.dir, env: { PUSH_KEY_ENABLED: 'true' } /* 0.163.3: the rail is off unless switched on */, now: () => b.clock, timers: b.timers, log: (m) => b.logs.push(m), localPubkey: () => LSP, lndGet: b.lndGet, lndPost: b.lndPost, deliverToWallet: b.deliver,
     walletReceivable: async () => { await at('room'); return { ok: true, mode: 'channel', fee_msat: '0' }; }, senderHtlc: async () => { await at('lock'); return { ok: true }; }, isPeerConnected: async () => { await at('peer'); return b.online; },
     sendWakePush: async () => {}, authOk: () => true, buildPublicHints: async () => [], plRecord() {}, leaseTouch() {}, touchWalletActive() {} });
   b.call = (p, x) => new Promise((res) => b.rail.handle({ headers: {}, url: p }, {}, p, 'POST', 'x', async () => x, (_r, d, s) => res({ s: s || 200, d })));

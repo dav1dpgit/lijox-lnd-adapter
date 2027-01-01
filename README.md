@@ -1,6 +1,6 @@
 # LIJOX Adapter
 
-**Status: 0.163.2 (2026-12-31). Runs live on the author's two LND nodes and, since 2026-11-19, on an independent operator's Start9 node. No third-party audit.** Every release is an annotated git tag with each file's sha256 in `RELEASES.md`; the author's two nodes deploy a tag's files and compare their hashes to that table. `KNOWN-FINDINGS.md` records defects found in the field, with dates. `MACAROON.md` is the least-privilege LND macaroon recipe the adapter needs. This repository starts from a clean first commit; the private development history is not published.
+**Status: 0.163.4 (2026-12-31). Runs live on the author's two LND nodes and, since 2026-11-19, on an independent operator's Start9 node. No third-party audit.** Every release is an annotated git tag with each file's sha256 in `RELEASES.md`; the author's two nodes deploy a tag's files and compare their hashes to that table. `KNOWN-FINDINGS.md` records defects found in the field, with dates. `MACAROON.md` is the least-privilege LND macaroon recipe the adapter needs. This repository starts from a clean first commit; the private development history is not published.
 
 The standard the adapter implements is at [dav1dpgit/LIJOX](https://github.com/dav1dpgit/LIJOX); the wallet at [dav1dpgit/lightninginajar](https://github.com/dav1dpgit/lightninginajar).
 
@@ -75,7 +75,7 @@ WHAT YOU NEED BEFORE STARTING
 1. GET THE CODE — pinned to a release, verified
        git clone https://github.com/dav1dpgit/lijox-lnd-adapter && cd lijox-lnd-adapter
        git fetch --tags
-       git checkout v0.163.2         # the newest tag — the last row of RELEASES.md
+       git checkout v0.163.4         # the newest tag — the last row of RELEASES.md
    Verify integrity against that row (since 0.57.0 every row lists
    each file's own sha256; a file the row calls unchanged keeps the
    hash of the last row that named it):
@@ -222,7 +222,17 @@ WHAT YOU NEED BEFORE STARTING
      payment of its own that ends fewer than 34 blocks
      (LSPS2_OWN_PAYMENT_MIN_GAP_BLOCKS) below the block at which LND
      sends the held part back. No key change.
-     MOVE TO 0.163.2 FROM ANY OLDER RELEASE.
+     (0.163.3 carries this repair too.)
+   - Push Key is off unless the provider turns it on (0.163.3). One
+     setting, PUSH_KEY_ENABLED, off unless it reads true. Off: a quote,
+     a lock, a claim and a delivery asked by another provider's wallet
+     are refused where they come in; a key already locked goes back to
+     its sender when its window ends or when the sender cancels it, and
+     what is in flight runs to its end. Leave it off until a release
+     says to turn it on. No key change.
+     (0.163.4 is this release with one comment shortened; it is the
+     one to take.)
+     MOVE TO 0.163.4 FROM ANY OLDER RELEASE.
    - Payment holding "Off" (0.152.2): a wallet set to Off has nothing
      held for it while it is away, and is served while it is open.
      Until 0.152.1 a payment that needs a new channel, on an invoice
