@@ -1,6 +1,6 @@
 # Running a LIJOX provider in Docker — the operator runbook
 
-Guide of 2027-01-01 · LIJOX Adapter 0.163.6 · LND (Terminus) 0.21.8, third build
+Guide of 2027-01-01 · LIJOX Adapter 0.163.7 · LND (Terminus) 0.21.8, third build
 
 For a Linux box that runs LND and Docker: a plain Ubuntu node, an Umbrel, a RaspiBlitz. Every command is in its own
 box, labelled with the machine it runs on. Nothing here overwrites a file on your box: a dated `.bak` copy comes
@@ -156,30 +156,30 @@ git -C /opt/lijox fetch --tags
 ```
 
 ```
-git -C /opt/lijox checkout v0.163.6
+git -C /opt/lijox checkout v0.163.7
 ```
 
 ```
 git -C /opt/lijox rev-parse --short HEAD
 ```
 
-It prints the id of the commit the tag names. GitHub's list of tags for the repository shows the same id beside `v0.163.6`.
+It prints the id of the commit the tag names. GitHub's list of tags for the repository shows the same id beside `v0.163.7`.
 
 ```
 sha256sum /opt/lijox/lij-adapter.js /opt/lijox/push.js
 ```
 
-Open `/opt/lijox/RELEASES.md`, find the row `0.163.6`, and compare both hashes: they are the two files that row names. A file a row does not name keeps the hash of the last row that named it; check any other file against that row the same way. One mismatch = stop and ask.
+Open `/opt/lijox/RELEASES.md`, find the row `0.163.7`, and compare both hashes: they are the two files that row names. A file a row does not name keeps the hash of the last row that named it; check any other file against that row the same way. One mismatch = stop and ask.
 
 ### 4b. Build the image
 
 **[NODE]** (a few minutes; it downloads the Node.js base image and the adapter's dependencies):
 
 ```
-docker build -f /opt/lijox/ops/docker/Dockerfile -t lijox-adapter:v0.163.6 /opt/lijox
+docker build -f /opt/lijox/ops/docker/Dockerfile -t lijox-adapter:v0.163.7 /opt/lijox
 ```
 
-The last line is `naming to docker.io/library/lijox-adapter:v0.163.6`. If `npm ci` fails inside the build, send back the last twenty lines; nothing is on your box yet.
+The last line is `naming to docker.io/library/lijox-adapter:v0.163.7`. If `npm ci` fails inside the build, send back the last twenty lines; nothing is on your box yet.
 
 ### 4c. The state folder
 
@@ -294,7 +294,7 @@ What a good first start prints, in order (Ctrl-C leaves the log; the adapter kee
 1. `[Doctor] LND REST reachable, macaroon accepted, node identity matches (03…).` — the baked key works and `NODE_PUBKEY` is right.
 2. `[Doctor] LND gRPC port reachable at localhost:10009.`
 3. `[Doctor] all checks passed.`
-4. The banner: `LIJOX Adapter v0.163.6`.
+4. The banner: `LIJOX Adapter v0.163.7`.
 5. `[Startup] LND connected: <alias> (N active channels, pubkey 03…)`
 6. `[Startup] HtlcInterceptor: subscribed` — the JIT path is live.
 7. `[Registry] no registry configured — running registry-free` (until §6c), or `[Registry] Registered at <registry>: { ok: true … }`.

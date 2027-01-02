@@ -17,8 +17,8 @@ const has = (re) => lines.some((l) => re.test(l));
 const A = fs.readFileSync(path.join(__dirname, 'lij-adapter.js'), 'utf8'); const G = fs.readFileSync(path.join(__dirname, 'lnd-grpc.js'), 'utf8'); const S = fs.readFileSync(path.join(__dirname, 'lij-sm.js'), 'utf8');
 check(A.includes("try { SM.emit('answered', { ck: String((ck && ck.chan_id) || '0') + ':' + String((ck && ck.htlc_id) || '0'), action: String(action || '') }); } catch (_) {}") && A.includes('sentWatch.noteResolution(ck, action);'),
   's1 the adapter passes every answer written to LND on to the list, beside the note it already kept');
-check(G.includes("if (hooks && typeof hooks.onResolve === 'function') hooks.onResolve(resp.incoming_circuit_key, resp.action);") && (G.match(/noteAnswer\(/g) || []).length >= 3,
-  's2 the interceptor wrapper tells its caller of an answer wherever one is written (the handler\'s return and the later writes)');
+check(G.includes("if (hooks && typeof hooks.onResolve === 'function') hooks.onResolve(resp.incoming_circuit_key, resp.action);") && /const writeNow = \(key, resp\) => \{\n    currentCall\.write\(resp\);[\s\S]*?\n    noteAnswer\(resp\);\n  \};/.test(G),
+  's2 the interceptor wrapper tells its caller of each answer it writes: one place writes (the handler\'s answers and the later ones), and that place tells');
 check(S.includes("&& Date.now() - it.entered_at > 90000") && S.includes("transition(it, 'PASSTHROUGH', 'aged out"), 's3 the 90-s rule is still there as the backstop');
 check(!/lndPost|lndGet|require\('http|fetch\(/.test(S), 's4 the list still only watches: no LND call, no network');
 

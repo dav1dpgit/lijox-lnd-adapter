@@ -2472,15 +2472,28 @@ async function sendToRouteV2Hard(client, hash, route, timeoutMs, tag) {
 const OFFLINE_HOLD_ENABLED = process.env.LSPS2_OFFLINE_HOLD_ENABLED !== 'false';
 const OFFLINE_HOLD_CAP_MS = parseInt(process.env.LSPS2_OFFLINE_HOLD_CAP_MS || '180000', 10);
 const OFFLINE_MIN_HEADROOM_BLOCKS = parseInt(process.env.LSPS2_OFFLINE_MIN_HEADROOM_BLOCKS || '18', 10);
+// ── a channel for a payment ──
+// This release opens NO channel for a payment (CHANNEL_FOR_PAYMENT_OFFERED). The on-chain reserve check (jitReserveOk)
+// is asked ahead of every channel the adapter opens for a payment — a payment that arrives for a purchase, a payment to
+// a Lightning address delivered into a new channel, a merge into a new channel — and for the answer to a wallet that
+// asks what it can receive; it answers no. A payment that arrives for a purchase is sent back at once: nothing is held
+// for it. A wallet that has a channel is served as it was.
+const CHANNEL_FOR_PAYMENT_OFFERED = false;   // this release: no channel is opened for a payment
+setTimeout(() => { if (!CHANNEL_FOR_PAYMENT_OFFERED) console.log('[JIT] this release opens no channel for a payment: a payment that needs a new channel is sent back; wallets with a channel are served as they were'); }, 10000).unref();
+// ── end of a channel for a payment
 // ── direct delivery (0.163.6) ──
 // A payment held for a wallet that was away is delivered in one of two ways once the wallet is back: the adapter hands
 // it back to LND, which passes the payer's own payment on over the wallet's channel; or the adapter pays the wallet
-// directly and settles the payer's payment with the preimage (B-10, the direct delivery). The direct delivery is OFF
-// unless the provider turns it on (LSPS2_DIRECT_DELIVERY=true). Off: every held payment is handed back to LND.
+// directly and settles the payer's payment with the preimage (B-10, the direct delivery). The direct delivery is OFF:
+// every held payment is handed back to LND. This release does not offer it (DIRECT_DELIVERY_OFFERED): the provider's
+// setting LSPS2_DIRECT_DELIVERY=true is read, said in the journal, and not followed.
+const DIRECT_DELIVERY_OFFERED = false;   // this release: the direct delivery is not offered, whatever the setting reads
 const DIRECT_DELIVERY = (() => {
-  const on = String(process.env.LSPS2_DIRECT_DELIVERY || 'false').trim().toLowerCase() === 'true';
+  const asked = String(process.env.LSPS2_DIRECT_DELIVERY || 'false').trim().toLowerCase() === 'true';
+  const on = asked && DIRECT_DELIVERY_OFFERED;
   setTimeout(() => console.log(on ? '[B-10] direct delivery ON (LSPS2_DIRECT_DELIVERY=true): the adapter pays a wallet that is back directly'
-    : '[B-10] direct delivery OFF on this provider (LSPS2_DIRECT_DELIVERY is not true): a payment held for a wallet that was away is handed back to LND when the wallet is back'), 10000).unref();
+    : (asked ? '[B-10] LSPS2_DIRECT_DELIVERY=true is set and NOT FOLLOWED: this release does not offer the direct delivery — a payment held for a wallet that was away is handed back to LND when the wallet is back'
+      : '[B-10] direct delivery OFF on this provider (LSPS2_DIRECT_DELIVERY is not true): a payment held for a wallet that was away is handed back to LND when the wallet is back')), 10000).unref();
   return on;
 })();   // ── end of direct delivery
 // ── 0.152.2 (S77 Fri 2026-12-11 — read at that session's open and shown with this file's own timer and replay: the
@@ -3203,6 +3216,10 @@ setTimeout(async () => {
 }, 6000);
 
 async function jitReserveOk(fundingSats, who) {
+  if (!CHANNEL_FOR_PAYMENT_OFFERED) {
+    console.warn(`[RESERVE] JIT open REFUSED for ${who}: this release opens no channel for a payment`);
+    return false;
+  }
   try {
     const b = await lndGet('/v1/balance/blockchain');
     const confirmed = parseInt(b.confirmed_balance || '0', 10);
@@ -4781,7 +4798,7 @@ async function handleInterceptedHtlc(req) {
           });
           offlineHtlcsHeld += 1;
           if (_b18fwdFirst) {
-            const _holdMs = scheduleHtlcWatchdog(pHash, fwdAutoFail, clientHoldCapMs(c.remote_pubkey));  /* v0.54.5: per-client */
+            const _holdMs = scheduleHtlcWatchdog(pHash, fwdAutoFail, fwdHoldCap);  /* v0.54.5: per-client · the figure of the decision above: the wallet's choice inside the blocks this payment has */
             sendWakePush(c.remote_pubkey, _holdMs).catch(() => {});   /* 0.88.1: the window actually held */
           }
           return null;  // HOLD -- reconnect-poll RESUMEs it
@@ -4804,6 +4821,11 @@ async function handleInterceptedHtlc(req) {
       console.log(`[LSPS2] reservation expired for scid=${outgoingScidHex} payment_hash=${paymentHashHex} — FAIL`);
       pendingJitBuys.delete(outgoingScidHex);
       return FAIL_UNKNOWN;
+    }
+    if (!CHANNEL_FOR_PAYMENT_OFFERED) {   // nothing is held and nothing is added up for a channel that is not opened
+      console.warn(`[JIT] a payment for scid=${outgoingScidHex} is sent back: this release opens no channel for a payment`);
+      try { SM.emit('hold_refused', { hash: paymentHashHex, why: 'no channel for a payment' }); } catch (_) {}
+      return FAIL_TEMP;
     }
 
     // B-15 (invariant I1's sum-gate, absorbed live — first Phase 1 bite):
@@ -5280,6 +5302,50 @@ function scheduleHtlcWatchdog(paymentHashHex, autoFailHeight, capMs) {
   try { SM.emit('watchdog_scheduled', { hash: paymentHashHex, in_ms: msUntilDeadline }); } catch (_) {}
   return msUntilDeadline;   // 0.88.1: the window actually held — the wake states this number
 }
+
+// ── the held payment's own blocks ──
+// LND sends a held part back at the part's own block (auto_fail_height). A held payment ends ahead of that block: at
+// each turn of the poll the adapter reads LND's height, and a held payment whose own block is within heldEndBlocks()
+// of it ends then — through its refund timer, the one place that sends a held payment back to its payer and writes
+// the wallet's journal line. This holds for a payment held for a wallet that is away and for a payment parked for a
+// channel opening. The blocks kept are the ones the hold decision keeps (LSPS2_OFFLINE_MIN_HEADROOM_BLOCKS), and 3 at
+// the least. With no height from LND the look decides nothing and the timer stands. A payment whose own delivery or
+// opening is under way keeps that part's own rules.
+// The height read is kept (lndTipSeen): the stream code asks it for each answer (lnd-grpc.js, the part's own block).
+const HELD_END_FLOOR_BLOCKS = 3;
+const HELD_BLOCK_LOOK_MAX_MS = 120000;
+let heldBlockLookSince = 0;   // when the look that is under way began (0: none is)
+let lndTipSeen = 0;           // LND's height as last read (0: not read)
+let lndTipSeenAt = 0;         // ms of that read
+function heldEndBlocks() { return Math.max(HELD_END_FLOOR_BLOCKS, OFFLINE_MIN_HEADROOM_BLOCKS); }
+async function lndTipRead() {
+  try {
+    const info = await lndGet('/v1/getinfo');
+    const h = parseInt(info && info.block_height, 10) || 0;
+    if (h > 0) { if (h > lndTipSeen) lndTipSeen = h; lndTipSeenAt = Date.now(); }   // the height does not go down
+    if (htlcInterceptor && typeof htlcInterceptor.setTip === 'function') htlcInterceptor.setTip(lndTipSeen);   // the stream code keeps LND's height as last read
+    return h;
+  } catch (_) { return 0; }
+}
+async function heldBlockEnd() {
+  if (!pendingHtlcsForOfflineWallets.size) return 0;
+  if (heldBlockLookSince && Date.now() - heldBlockLookSince < HELD_BLOCK_LOOK_MAX_MS) return 0;
+  heldBlockLookSince = Date.now();
+  let n = 0;
+  try {
+    const tip = await lndTipRead();
+    if (!(tip > 0)) return 0;
+    for (const [paymentHashHex, held] of [...pendingHtlcsForOfflineWallets]) {
+      if (held._delivering || jitInflight.has(paymentHashHex)) continue;
+      if (!(held.auto_fail_height > 0) || tip < held.auto_fail_height - heldEndBlocks()) continue;
+      console.warn(`[LSPS2] held ${paymentHashHex.slice(0,16)}… — LND's height is ${tip}, ${held.auto_fail_height - tip} block(s) ahead of the payment's own block at LND (${held.auto_fail_height}): the hold ends`);
+      cancelHtlcWatchdog(paymentHashHex);
+      scheduleHtlcWatchdog(paymentHashHex, held.auto_fail_height, 1);   // the refund timer, at once
+      n += 1;
+    }
+  } finally { heldBlockLookSince = 0; }
+  return n;
+}   // ── end of the held payment's own blocks
 
 // v0.18: cancel a watchdog (called when the HTLC is settled or otherwise
 // resolved before expiry).
@@ -6357,6 +6423,7 @@ async function processPendingHtlcsForPubkey(pubkeyHex, opts) {
       }
       try {
         const chans = await lndGet('/v1/channels').catch(() => null);
+        if (pendingHtlcsForOfflineWallets.get(paymentHashHex) !== held) continue;   // the record got its answer while LND was asked (the hold's end, or another look): one answer for a payment
         const scidDec = BigInt('0x' + held.outgoing_scid_hex).toString();
         // B-3: held entries store the onion scid, which may be the ALIAS.
         const c = chans && (chans.channels || []).find(ch => (String(ch.chan_id) === scidDec || (ch.alias_scids || []).map(String).includes(scidDec)) && ch.active);
@@ -6555,7 +6622,9 @@ function reconnectPollTick() {
       }
     }
   }
+  if (Date.now() - lndTipSeenAt >= 4000) lndTipRead().catch(() => {});   // LND's height, kept for the stream code: read at each turn of the poll
   if (pendingHtlcsForOfflineWallets.size === 0) return;
+  heldBlockEnd().catch((e) => console.error(`[LSPS2] reconnect-poll heldBlockEnd error: ${e.message}`));   // the held payment's own blocks
   // De-duplicate pubkeys among pending HTLCs (one wallet may have multiple).
   const pubkeys = new Set();
   for (const [, held] of pendingHtlcsForOfflineWallets) {
@@ -7884,7 +7953,8 @@ function settingsReport() {
     row('Offline hold', 'hold for offline wallets', 'LSPS2_OFFLINE_HOLD_ENABLED', OFFLINE_HOLD_ENABLED, '', 'on by default (0.80.0) — the wallet\'s Privacy dial picks its window, Off included; false here fails every offline send at once'),
     row('Offline hold', 'ceiling', 'LSPS2_OFFLINE_HOLD_CAP_MS', OFFLINE_HOLD_CAP_MS, 'ms', Math.round(OFFLINE_HOLD_CAP_MS / 60000) + ' min — the most a wallet\'s dial can ask for'),
     row('Offline hold', 'CLTV headroom', 'LSPS2_OFFLINE_MIN_HEADROOM_BLOCKS', OFFLINE_MIN_HEADROOM_BLOCKS, 'blocks', 'the least room an HTLC must have left to be held at all'),
-    row('Offline hold', 'direct delivery', 'LSPS2_DIRECT_DELIVERY', DIRECT_DELIVERY ? 'true' : 'false', '', 'off unless true (0.163.6) — off: a payment held for a wallet that was away is handed back to LND when the wallet is back; on: the adapter pays the wallet directly'),
+    row('Channel for a payment', 'offered', '', CHANNEL_FOR_PAYMENT_OFFERED ? 'yes' : 'no', '', 'this release opens no channel for a payment: a payment that needs a new channel is sent back; wallets with a channel are served as they were'),
+    row('Offline hold', 'direct delivery', 'LSPS2_DIRECT_DELIVERY', DIRECT_DELIVERY ? 'true' : 'false', '', 'off in this release, whatever the setting reads — a payment held for a wallet that was away is handed back to LND when the wallet is back'),
     row('Push Key', 'offered', 'PUSH_KEY_ENABLED', pushRail.settings().enabled ? 'true' : 'false', '', 'off unless true (0.163.3) — false refuses a new key, a claim and a payout through another provider; what is under way runs to its end'),
     row('Push Key', 'delivery fee base', 'PUSH_DELIVERY_FEE_BASE_MSAT', pushRail.settings().fee_base_msat, 'msat', 'the sender pays it on top of the amount; kept whether or not a route costs it (0.82.0)'),
     row('Push Key', 'delivery fee', 'PUSH_DELIVERY_FEE_PPM', pushRail.settings().fee_ppm, 'ppm', 'of the amount — the ceiling a cross-provider delivery may spend'),

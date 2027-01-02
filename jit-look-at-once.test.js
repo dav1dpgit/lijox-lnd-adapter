@@ -22,7 +22,7 @@ const LOOK = lift(/function jitLookAtOnceWindowMs\(\) \{[\s\S]*?\/\/ ── end 
 const REPLAY = lift(/async function processPendingHtlcsForPubkey\(pubkeyHex, opts\) \{[\s\S]*?\n\}\n/, 'processPendingHtlcsForPubkey');
 // 0.163.6: the direct delivery is off unless the provider turns it on; what is tested here is what it does when on
 const DIRECT_DEF = lift(/\/\/ ── direct delivery \(0\.163\.6\)[\s\S]*?\/\/ ── end of direct delivery/, 'the direct delivery block');   // a file older than 0.163.6 has no such setting: its replay always makes the direct delivery
-const DIRECT_ON = DIRECT_DEF ? new Function('process', 'setTimeout', 'console', DIRECT_DEF + '\n; return DIRECT_DELIVERY;')({ env: { LSPS2_DIRECT_DELIVERY: 'true' } }, () => ({ unref() {} }), console) : true;
+const DIRECT_ON = true;   // the replay is run here with the direct delivery's switch set on inside the test; the provider's setting is direct-delivery.test.js's
 const HOLD = lift(/function holdEntryAppend\(paymentHashHex, record\) \{[\s\S]*?\n\}\n/, 'holdEntryAppend');
 const OPEN = lift(/async function openChannelAndForward\(req, promise, scidHex, paymentHashHex\) \{[\s\S]*?\n\}\n/, 'openChannelAndForward');
 const SIB = lift(/function jitFailSiblings\(promise, req, why\) \{[\s\S]*?\n\}\n/, 'jitFailSiblings');

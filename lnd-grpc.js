@@ -542,8 +542,30 @@ function sendToRouteV2(client, paymentHash, route, timeoutMs) {
  *
  * Reconnect-with-backoff matches the unidirectional wrapper.
  *
- * Returns: { stop(), getCounters(), isOpen(key), openCount() } where counters is
- * { connected, htlcs_seen, reconnects, errors, last_error }.
+ * Returns: { stop(), getCounters(), isOpen(key), isOffered(key), setTip(n), openCount() } where counters is
+ * { connected, htlcs_seen, reconnects, errors, last_error, answers_refused, answers_waiting, answers_dropped,
+ *   answers_past_block }.
+ *
+ * ONE ANSWER FOR A PART, ON THE STREAM LND OFFERED IT ON. LND takes an answer for a part it holds and has offered on
+ * the open stream. The wrapper keeps, for the open stream, which parts LND has offered there and which of them have
+ * their answer. An answer for a part that is offered and open is written at once. An answer for a part that has its
+ * answer on this stream is not written. An answer for any other part (no stream is open, or LND has not offered the
+ * part on the open one) waits: when LND offers that part, the waiting answer is written and the handler is not asked
+ * about the part. Where two answers wait for one part, a SETTLE stays and any other answer gives way to it. Every
+ * answer of the adapter — the handler's own and the ones given elsewhere (getCounters()._lastWrite) — takes this way.
+ *
+ * THE PART'S OWN BLOCK. LND's offer states the block at which LND sends the part back by itself (auto_fail_height).
+ * The caller gives LND's height as it has last read it (0: not read), by setTip(n) on the returned object, or by
+ * hooks.tip(). Once that height is at or over a
+ * part's own block, nothing is written for the part (the answer's return is 'past'), and what was kept for it goes;
+ * a FAIL or a RESUME is not written one block under that block either, and the height does not go down.
+ * Up to that block an answer that waits, and every SETTLE written, is KEPT, whatever time passes: it is written each time
+ * LND offers the part. Only where no block is known for a part, or no height is read, the two waits are the limits:
+ * hooks.waitMs (10 s) for a waiting FAIL or RESUME on an open stream, hooks.settleWaitMs (24 h) for a SETTLE.
+ *
+ * ONE CALL OF THE HANDLER FOR A PART AT A TIME. When LND offers a part while the handler's earlier call for that part
+ * has not ended (a new stream, for instance), the handler is not called a second time; the answer of the call under
+ * way is written when it comes.
  *
  * 0.133.0 (S70): the wrapper also keeps which intercepted HTLCs are still unanswered — isOpen("chan_id:htlc_id") —
  * and tells the caller of every answer it has written to LND's stream: hooks.onResolve(incoming_circuit_key, action).
@@ -553,7 +575,7 @@ function sendToRouteV2(client, paymentHash, route, timeoutMs) {
  * @param client       Router gRPC client from makeRouterClient()
  * @param onRequest    (req: ForwardHtlcInterceptRequest) => ForwardHtlcInterceptResponse
  * @param name         log prefix, default 'Interceptor'
- * @param hooks        optional { onResolve(incoming_circuit_key, action) }
+ * @param hooks        optional { onResolve(incoming_circuit_key, action), tip(), waitMs, settleWaitMs }
  */
 function subscribeHtlcInterceptor(client, onRequest, name = 'Interceptor', hooks = null) {
   let stopped = false;
@@ -566,14 +588,11 @@ function subscribeHtlcInterceptor(client, onRequest, name = 'Interceptor', hooks
     reconnects: 0,
     errors: 0,
     last_error: null,
+    answers_refused: 0,
+    answers_waiting: 0,
+    answers_dropped: 0,
+    answers_past_block: 0,
   };
-  // v0.54.2 (f, correctly scoped): resolutions written while the interceptor
-  // stream is down wait here and flush on reconnect. Previously the write
-  // helper was re-created per incoming HTLC and stayed bound to whichever
-  // stream existed then — after a reconnect it pointed at a dead stream and
-  // writes vanished silently. (0.54.1 placed this in the generic streaming
-  // helper by anchor mistake, breaking bridge + interceptor init — repaired.)
-  const pendingResolutions = [];
   // 0.133.0: the HTLCs handed to this adapter and not yet answered ("chan_id:htlc_id" → ms), and the word to the caller
   const openKeys = new Map();
   const ckStr = (ck) => `${String((ck && ck.chan_id) || '0')}:${String((ck && ck.htlc_id) || '0')}`;
@@ -591,16 +610,106 @@ function subscribeHtlcInterceptor(client, onRequest, name = 'Interceptor', hooks
       if (hooks && typeof hooks.onResolve === 'function') hooks.onResolve(resp.incoming_circuit_key, resp.action);
     } catch (_) { /* never in the way of an answer */ }
   };
-  counters._lastWrite = (resp) => {
-    if (currentCall) {
-      try { currentCall.write(resp); noteAnswer(resp); return true; }
-      catch (e) { console.error(`[${name}] live-stream write failed: ${e && e.message} — queueing`); }
-    } else {
-      console.warn(`[${name}] stream down — queueing resolution action=${resp && resp.action}`);
+  // ── one answer for a part, on the stream LND offered it on (the head of this function states the rules) ──
+  const WAIT_MS = (hooks && Number.isFinite(hooks.waitMs) && hooks.waitMs > 0) ? hooks.waitMs : 10000;
+  const SETTLE_WAIT_MS = (hooks && Number.isFinite(hooks.settleWaitMs) && hooks.settleWaitMs > 0) ? hooks.settleWaitMs : 24 * 3600 * 1000;
+  const KEPT_MAX = 100000;     // the most SETTLEs kept at one time; over it the first goes, with a line in the journal
+  let offered = new Map();     // the open stream: part → ms of LND's offer, while the part has no answer there
+  let answered = new Map();    // the open stream: part → the answer written there
+  let streamSince = 0;         // ms at which the open stream began
+  const waiting = new Map();   // part → { resp, at }: an answer that waits for LND's offer of its part
+  const settles = new Map();   // part → { resp, at }: each SETTLE written, kept for LND's next offer of its part
+  const ownBlock = new Map();  // part → the block at which LND sends the part back by itself (auto_fail_height of LND's offer)
+  const running = new Set();   // parts whose handler call has not ended
+  const isSettle = (r) => String(r && r.action) === 'SETTLE';
+  let tipSet = 0;   // LND's height as the caller last gave it (setTip)
+  const tipNow = () => { try { const t = (hooks && typeof hooks.tip === 'function') ? Number(hooks.tip()) : tipSet; return t > 0 ? t : 0; } catch (_) { return 0; } };
+  // at or over the part's own block nothing is written for it; a FAIL or a RESUME is not written one block under it either (the height is a read of a moment ago)
+  const pastBlock = (key, resp) => { const b = ownBlock.get(key) || 0, t = tipNow(); return b > 0 && t > 0 && t >= b - ((resp && !isSettle(resp)) ? 1 : 0); };
+  const writeNow = (key, resp) => {
+    currentCall.write(resp);
+    offered.delete(key);
+    answered.set(key, String(resp.action));
+    if (answered.size > 5000) answered.delete(answered.keys().next().value);
+    if (isSettle(resp)) {
+      settles.set(key, { resp, at: Date.now() });
+      if (settles.size > KEPT_MAX) {
+        const first = settles.keys().next().value;
+        settles.delete(first);
+        console.error(`[${name}] MANUAL ATTENTION: more than ${KEPT_MAX} SETTLEs are kept — the SETTLE kept for part ${first} goes`);
+      }
+    } else if (!waiting.has(key)) {
+      ownBlock.delete(key);
     }
-    pendingResolutions.push(resp);
+    noteAnswer(resp);
+  };
+  const sweepKept = () => {
+    try {
+      const now = Date.now(), tip = tipNow();
+      for (const [key, b] of ownBlock) {
+        if (!(tip > 0 && b > 0 && tip >= b)) continue;   // the part's own block has not come, or no height is read
+        const wt = waiting.get(key);
+        if (wt) {
+          waiting.delete(key);
+          counters.answers_dropped += 1;
+          console.error(`[${name}] MANUAL ATTENTION: the answer ${wt.resp && wt.resp.action} that waited for part ${key} is dropped — the part's own block ${b} has come (LND's height ${tip})`);
+        }
+        settles.delete(key);
+        offered.delete(key);
+        if (tip >= b + 144) ownBlock.delete(key);
+      }
+      for (const [key, st] of settles) {
+        if (ownBlock.get(key) > 0 && tip > 0) continue;   // kept until its part's own block
+        if (now - st.at >= SETTLE_WAIT_MS) settles.delete(key);
+      }
+      if (currentCall) {
+        for (const [key, wt] of waiting) {
+          if (ownBlock.get(key) > 0 && tip > 0) continue;   // kept until its part's own block
+          const age = now - Math.max(wt.at, streamSince);
+          if (age < (isSettle(wt.resp) ? SETTLE_WAIT_MS : WAIT_MS)) continue;
+          waiting.delete(key);
+          counters.answers_dropped += 1;
+          console.error(`[${name}] MANUAL ATTENTION: the answer ${wt.resp && wt.resp.action} for part ${key} is dropped — LND has not offered that part on the open stream in ${Math.round(age / 1000)}s, and no block is known for it`);
+        }
+      }
+      counters.answers_waiting = waiting.size;
+    } catch (_) { /* the sweep is not in the way of an answer */ }
+  };
+  const sweepLater = (ms) => { const t = setTimeout(sweepKept, ms + 20); if (t && typeof t.unref === 'function') t.unref(); };
+  const sweepTimer = setInterval(sweepKept, Math.min(WAIT_MS, 5000));
+  if (sweepTimer && typeof sweepTimer.unref === 'function') sweepTimer.unref();
+  const answer = (resp) => {
+    const key = ckStr(resp && resp.incoming_circuit_key);
+    if (pastBlock(key, resp)) {   // LND has sent this part back at its own block: nothing is written for it
+      counters.answers_past_block += 1;
+      const line = `[${name}] part ${key}: its own block ${ownBlock.get(key)} has come (LND's height ${tipNow()}) — ${resp && resp.action} is not written`;
+      if (isSettle(resp)) console.error(line + ' — MANUAL ATTENTION'); else console.warn(line);
+      offered.delete(key); waiting.delete(key); settles.delete(key);
+      counters.answers_waiting = waiting.size;
+      return 'past';
+    }
+    if (currentCall && offered.has(key)) {
+      try { writeNow(key, resp); waiting.delete(key); counters.answers_waiting = waiting.size; return true; }
+      catch (e) { console.error(`[${name}] live-stream write failed: ${e && e.message} — the answer waits`); }
+    } else if (currentCall && answered.has(key)) {
+      counters.answers_refused += 1;
+      console.warn(`[${name}] part ${key} has its answer on this stream (${answered.get(key)}) — ${resp && resp.action} is not written`);
+      return 'refused';
+    } else {
+      console.warn(`[${name}] ${currentCall ? 'LND has not offered part ' + key + ' on the open stream' : 'no stream is open'} — the answer ${resp && resp.action} waits for LND's offer of the part`);
+    }
+    const had = waiting.get(key);
+    if (had && (isSettle(had.resp) || !isSettle(resp))) {
+      counters.answers_refused += 1;
+      console.warn(`[${name}] part ${key} has a waiting answer (${had.resp && had.resp.action}) — ${resp && resp.action} is not kept`);
+      return 'refused';
+    }
+    waiting.set(key, { resp, at: Date.now() });
+    counters.answers_waiting = waiting.size;
+    sweepLater(isSettle(resp) ? SETTLE_WAIT_MS : WAIT_MS);
     return 'queued';
   };
+  counters._lastWrite = answer;
 
   const connect = () => {
     if (stopped) return;
@@ -609,15 +718,10 @@ function subscribeHtlcInterceptor(client, onRequest, name = 'Interceptor', hooks
     const call = client.htlcInterceptor();
     counters.connected = true;
     currentCall = call;
-    // v0.54.1 (f): flush any resolutions (SETTLE/FAIL/RESUME) that were
-    // generated while the stream was down. Ordering: queued first.
-    if (pendingResolutions.length) {
-      console.warn(`[${name}] stream back — flushing ${pendingResolutions.length} queued resolution(s)`);
-      const _q = pendingResolutions.splice(0, pendingResolutions.length);
-      for (const _r of _q) {
-        try { call.write(_r); noteAnswer(_r); }
-        catch (e) { console.error(`[${name}] queued-resolution flush failed: ${e && e.message} — re-queueing`); pendingResolutions.push(_r); break; }
-      }
+    offered = new Map(); answered = new Map(); streamSince = Date.now();   // a new stream: LND offers on it each part it holds
+    if (waiting.size) {
+      console.warn(`[${name}] stream open — ${waiting.size} answer(s) wait for LND's offer of their part`);
+      sweepLater(WAIT_MS);
     }
     let connectedLogged = false;
 
@@ -633,6 +737,32 @@ function subscribeHtlcInterceptor(client, onRequest, name = 'Interceptor', hooks
     call.on('data', (req) => {
       counters.htlcs_seen += 1;
       noteOpen(req && req.incoming_circuit_key);   // 0.133.0
+      const key = ckStr(req && req.incoming_circuit_key);
+      if (currentCall === call) {
+        const ownB = parseInt(req && req.auto_fail_height, 10) || 0;
+        if (ownB > 0) ownBlock.set(key, ownB);
+        answered.delete(key); offered.set(key, Date.now());
+        const wt = waiting.get(key) || settles.get(key);
+        if (wt && pastBlock(key, wt.resp)) {   // the part's own block has come: the answer kept for it is not written, and it goes
+          waiting.delete(key); settles.delete(key); counters.answers_waiting = waiting.size; counters.answers_past_block += 1;
+          console.error(`[${name}] LND offers part ${key} at its own block ${ownBlock.get(key)} (LND's height ${tipNow()}) — the answer ${wt.resp && wt.resp.action} kept for it is not written${isSettle(wt.resp) ? ' — MANUAL ATTENTION' : ''}`);
+          return;
+        }
+        if (wt) {   // an answer for this part waits, or its SETTLE is kept: it is written, and the handler is not asked
+          try {
+            writeNow(key, wt.resp); waiting.delete(key); counters.answers_waiting = waiting.size;
+            console.warn(`[${name}] LND offers part ${key} — the answer ${wt.resp && wt.resp.action} kept for it is written; the handler is not asked`);
+          } catch (e) {
+            console.error(`[${name}] the answer kept for part ${key} could not be written: ${e && e.message} — it stays kept`);
+          }
+          return;
+        }
+        if (running.has(key)) {   // the handler's call for this part has not ended: it is not called a second time, and its answer is written here when it comes
+          console.warn(`[${name}] LND offers part ${key} while the handler's call for it has not ended — the handler is not asked a second time`);
+          return;
+        }
+      }
+      running.add(key);
 
       // v0.4: handler may return a value OR a Promise. Promise.resolve()
       // normalizes both cases. We write the response back on the stream
@@ -650,9 +780,9 @@ function subscribeHtlcInterceptor(client, onRequest, name = 'Interceptor', hooks
         counters.errors += 1;
         counters.last_error = e && e.message;
         console.error(`[${name}] onRequest threw sync: ${e && e.message}; RESUME`);
+        running.delete(key);
         try {
-          call.write({ incoming_circuit_key: req.incoming_circuit_key, action: 'RESUME' });
-          noteAnswer({ incoming_circuit_key: req.incoming_circuit_key, action: 'RESUME' });
+          answer({ incoming_circuit_key: req.incoming_circuit_key, action: 'RESUME' });
         } catch (we) {
           console.error(`[${name}] sync-fallback write failed: ${we && we.message}`);
         }
@@ -672,8 +802,7 @@ function subscribeHtlcInterceptor(client, onRequest, name = 'Interceptor', hooks
             resp = { incoming_circuit_key: req.incoming_circuit_key, action: 'RESUME' };
           }
           try {
-            call.write(resp);
-            noteAnswer(resp);
+            answer(resp);
           } catch (e) {
             counters.errors += 1;
             counters.last_error = `write failed: ${e && e.message}`;
@@ -685,12 +814,12 @@ function subscribeHtlcInterceptor(client, onRequest, name = 'Interceptor', hooks
           counters.last_error = e && e.message;
           console.error(`[${name}] onRequest rejected: ${e && e.message}; RESUME`);
           try {
-            call.write({ incoming_circuit_key: req.incoming_circuit_key, action: 'RESUME' });
-            noteAnswer({ incoming_circuit_key: req.incoming_circuit_key, action: 'RESUME' });
+            answer({ incoming_circuit_key: req.incoming_circuit_key, action: 'RESUME' });
           } catch (we) {
             console.error(`[${name}] reject-fallback write failed: ${we && we.message}`);
           }
-        });
+        })
+        .then(() => { running.delete(key); }, () => { running.delete(key); });
 
     });
 
@@ -732,6 +861,7 @@ function subscribeHtlcInterceptor(client, onRequest, name = 'Interceptor', hooks
   return {
     stop: () => {
       stopped = true;
+      try { clearInterval(sweepTimer); } catch (_) { /* ignore */ }
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
@@ -746,6 +876,8 @@ function subscribeHtlcInterceptor(client, onRequest, name = 'Interceptor', hooks
     },
     getCounters: () => ({ ...counters }),
     isOpen: (key) => openKeys.has(String(key)),   // 0.133.0
+    setTip: (n) => { const v = Number(n); if (v > tipSet) tipSet = v; },   // LND's height as the caller last read it; it does not go down
+    isOffered: (key) => !!currentCall && offered.has(String(key)) && !pastBlock(String(key)),   // LND has offered the part on the open stream, it has no answer there, and its own block has not come
     openCount: () => openKeys.size,
   };
 }

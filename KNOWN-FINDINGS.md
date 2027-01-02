@@ -1894,3 +1894,30 @@ it; one held for longer than those leave room for is refused by the wallet and g
 is was not measured. lij-adapter.js alone differs from 0.163.5. Tested against stand-ins for LND with a counted clock
 (direct-delivery.test.js; the file of 0.163.5 fails it; 10 rules broken on purpose, each turns it red).
 NOT SEEN: on a box.
+
+**0.163.7.** The answers to LND, the hold for a wallet that is away, and no channel for a payment. WHERE: the stream on
+which LND offers each payment part to the adapter (lnd-grpc.js, `subscribeHtlcInterceptor`); a payment held for a
+wallet whose channel is not active (0.80.0); the on-chain reserve check that is asked ahead of every channel the
+adapter opens for a payment (`jitReserveOk`). NOW, THE ANSWERS: on one stream LND gets one answer for a part it has
+offered there. An answer for a part LND has not offered on the open stream waits for that offer and is written then; a
+SETTLE stays over any other waiting answer, and each SETTLE written is kept and written again when LND offers its part
+again. The adapter keeps each part's own block (LND's `auto_fail_height`) and LND's height, read at each turn of the
+poll: at or over that block nothing is written for the part and what was kept for it goes, and a FAIL or a RESUME is
+not written one block under it either. The handler is called for one part once at a time. NOW, THE HOLD: the refund
+timer gets the hold worked out for the payment (the wallet's choice inside the blocks the payment has), and each turn
+of the poll ends a held payment that is within 18 blocks of its own block (`LSPS2_OFFLINE_MIN_HEADROOM_BLOCKS`; 3 at
+the least). The hand-back to LND asks, after its look at LND's channel list, whether the held record is still the one
+it began with. `LSPS2_DIRECT_DELIVERY=true` is read, said in the journal, and not followed: every held payment is
+handed back to LND. NOW, NO CHANNEL FOR A PAYMENT: this release opens no channel for a payment. The reserve check
+answers no ahead of asking LND, in each of its four places: a payment that arrives for a purchase, a payment to a
+Lightning address that would be delivered into a new channel, a merge into a new channel, and the answer to a wallet
+that asks what it can receive (`provider_reserve`, with what its channels can take). A payment that arrives for a
+purchase is sent back at once; nothing is held for it. A wallet with a channel is served as it was. The Console's
+Settings show the row "Channel for a payment: no", and the journal says it about ten seconds after a start. Nothing to
+set; no key change. LIMITS KNOWN AT RELEASE: a wallet with no channel at this provider gets none from this release, and
+a payment larger than a wallet's channels can take is sent back. A purchase can still be made; the payment for it is
+sent back. lnd-grpc.js and lij-adapter.js differ from 0.163.6; the start-up function and the HTTP handler are as
+0.163.6 released them. Tested against stand-ins for LND with a counted clock (interceptor-answers.test.js,
+hold-hand-back.test.js, direct-delivery.test.js, channel-offered.test.js; the files of 0.163.6 fail each; 34 rules
+broken on purpose, each turns its test red).
+NOT SEEN: on a box.
