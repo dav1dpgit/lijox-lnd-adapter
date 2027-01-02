@@ -2472,6 +2472,17 @@ async function sendToRouteV2Hard(client, hash, route, timeoutMs, tag) {
 const OFFLINE_HOLD_ENABLED = process.env.LSPS2_OFFLINE_HOLD_ENABLED !== 'false';
 const OFFLINE_HOLD_CAP_MS = parseInt(process.env.LSPS2_OFFLINE_HOLD_CAP_MS || '180000', 10);
 const OFFLINE_MIN_HEADROOM_BLOCKS = parseInt(process.env.LSPS2_OFFLINE_MIN_HEADROOM_BLOCKS || '18', 10);
+// ── direct delivery (0.163.6) ──
+// A payment held for a wallet that was away is delivered in one of two ways once the wallet is back: the adapter hands
+// it back to LND, which passes the payer's own payment on over the wallet's channel; or the adapter pays the wallet
+// directly and settles the payer's payment with the preimage (B-10, the direct delivery). The direct delivery is OFF
+// unless the provider turns it on (LSPS2_DIRECT_DELIVERY=true). Off: every held payment is handed back to LND.
+const DIRECT_DELIVERY = (() => {
+  const on = String(process.env.LSPS2_DIRECT_DELIVERY || 'false').trim().toLowerCase() === 'true';
+  setTimeout(() => console.log(on ? '[B-10] direct delivery ON (LSPS2_DIRECT_DELIVERY=true): the adapter pays a wallet that is back directly'
+    : '[B-10] direct delivery OFF on this provider (LSPS2_DIRECT_DELIVERY is not true): a payment held for a wallet that was away is handed back to LND when the wallet is back'), 10000).unref();
+  return on;
+})();   // ── end of direct delivery
 // ── 0.152.2 (S77 Fri 2026-12-11 — read at that session's open and shown with this file's own timer and replay: the
 // refund timer of a parked payment ran on while the adapter's own part for that payment was under way. A hold shorter
 // than an opening takes failed the payer's payment back, and the opening went on and paid the wallet. The operator's
@@ -6325,7 +6336,7 @@ async function processPendingHtlcsForPubkey(pubkeyHex, opts) {
       // set must RESUME its shards instead (a partial trampoline pays a
       // fraction the recipient can never claim — M3a2 specimen).
       if (jitInflight.has(paymentHashHex)) continue;   // 0.114.0 (F1): the probe owns a parked hash — no second send, no RESUME
-      if (invSec && (!held.entries || held.entries.length === 1)) {
+      if (DIRECT_DELIVERY && invSec && (!held.entries || held.entries.length === 1)) {   // 0.163.6: only where the provider has turned the direct delivery on
         held._delivering = 'a direct delivery';   // 0.152.2 (R1): from here the refund timer waits for this delivery
         try {
           const done = await trampolineForwardHeld(held, paymentHashHex, invSec);
@@ -7873,6 +7884,7 @@ function settingsReport() {
     row('Offline hold', 'hold for offline wallets', 'LSPS2_OFFLINE_HOLD_ENABLED', OFFLINE_HOLD_ENABLED, '', 'on by default (0.80.0) — the wallet\'s Privacy dial picks its window, Off included; false here fails every offline send at once'),
     row('Offline hold', 'ceiling', 'LSPS2_OFFLINE_HOLD_CAP_MS', OFFLINE_HOLD_CAP_MS, 'ms', Math.round(OFFLINE_HOLD_CAP_MS / 60000) + ' min — the most a wallet\'s dial can ask for'),
     row('Offline hold', 'CLTV headroom', 'LSPS2_OFFLINE_MIN_HEADROOM_BLOCKS', OFFLINE_MIN_HEADROOM_BLOCKS, 'blocks', 'the least room an HTLC must have left to be held at all'),
+    row('Offline hold', 'direct delivery', 'LSPS2_DIRECT_DELIVERY', DIRECT_DELIVERY ? 'true' : 'false', '', 'off unless true (0.163.6) — off: a payment held for a wallet that was away is handed back to LND when the wallet is back; on: the adapter pays the wallet directly'),
     row('Push Key', 'offered', 'PUSH_KEY_ENABLED', pushRail.settings().enabled ? 'true' : 'false', '', 'off unless true (0.163.3) — false refuses a new key, a claim and a payout through another provider; what is under way runs to its end'),
     row('Push Key', 'delivery fee base', 'PUSH_DELIVERY_FEE_BASE_MSAT', pushRail.settings().fee_base_msat, 'msat', 'the sender pays it on top of the amount; kept whether or not a route costs it (0.82.0)'),
     row('Push Key', 'delivery fee', 'PUSH_DELIVERY_FEE_PPM', pushRail.settings().fee_ppm, 'ppm', 'of the amount — the ceiling a cross-provider delivery may spend'),

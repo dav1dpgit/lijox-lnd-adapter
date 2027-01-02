@@ -1880,3 +1880,17 @@ one has ended is not ended a second time. Nothing to set, no key change. lij-ada
 Tested against a stand-in for LND alone, with a counted clock (own-payment-end.test.js, part E: the orders end on what
 was paid out against what was collected; the file of 0.163.4 fails it; 11 rules broken on purpose, each turns it red).
 NOT SEEN: on a box.
+
+**0.163.6.** Direct delivery is off unless the provider turns it on. WHERE: a payment held for a wallet that was away
+(0.80.0), at the moment the wallet is back. There are two ways to deliver it. The adapter hands it back to LND, and LND
+passes the payer's own payment on over the wallet's channel; a payment in several parts always went this way. Or the
+adapter pays the wallet directly and settles the payer's payment with the preimage (the direct delivery); a payment in
+one part went this way when the wallet had registered its invoice. NOW: one setting, `LSPS2_DIRECT_DELIVERY`, off
+unless it reads `true`. Off, every held payment is handed back to LND once the wallet's channel is active. On, the
+direct delivery is made as in 0.163.5. The Console's Settings show the setting, and the journal says which it is about
+ten seconds after a start. Nothing else changes: what is held, for how long, and when a held payment goes back to its
+payer are as they were. LIMITS KNOWN AT RELEASE: a payment that LND passes on keeps the block limits its payer gave
+it; one held for longer than those leave room for is refused by the wallet and goes back to the payer. How long that
+is was not measured. lij-adapter.js alone differs from 0.163.5. Tested against stand-ins for LND with a counted clock
+(direct-delivery.test.js; the file of 0.163.5 fails it; 10 rules broken on purpose, each turns it red).
+NOT SEEN: on a box.

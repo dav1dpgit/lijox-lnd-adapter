@@ -28,6 +28,9 @@ const REPLAY = lift(/async function processPendingHtlcsForPubkey\(pubkeyHex, opt
 const OPEN = lift(/async function openChannelAndForward\(req, promise, scidHex, paymentHashHex\) \{[\s\S]*?\n\}\n/, 'openChannelAndForward');
 const SIB = lift(/function jitFailSiblings\(promise, req, why\) \{[\s\S]*?\n\}\n/, 'jitFailSiblings');
 const DELIVER = lift(/async function trampolineForwardHeld\(held, paymentHashHex, invSec\) \{[\s\S]*?\n\}\n/, 'trampolineForwardHeld');
+// 0.163.6: the direct delivery is off unless the provider turns it on; what is tested here is what it does when on
+const DIRECT_DEF = lift(/\/\/ ── direct delivery \(0\.163\.6\)[\s\S]*?\/\/ ── end of direct delivery/, 'the direct delivery block');   // a file older than 0.163.6 has no such setting: its replay always makes the direct delivery
+const DIRECT_ON = DIRECT_DEF ? new Function('process', 'setTimeout', 'console', DIRECT_DEF + '\n; return DIRECT_DELIVERY;')({ env: { LSPS2_DIRECT_DELIVERY: 'true' } }, () => ({ unref() {} }), console) : true;
 const PARK = lift(/function jitInflightPark\(o\) \{[\s\S]*?\n\}\n/, 'jitInflightPark');
 const FLUSH = lift(/async function flushVariable\(promise, scidHex, paymentHashHex\) \{[\s\S]*?\n\}\n/, 'flushVariable');
 const HANDLER = lift(/async function handleInterceptedHtlc\(req\) \{[\s\S]*?\n\}\n/, 'handleInterceptedHtlc');
@@ -107,7 +110,7 @@ function world(o) {
     async () => { await c.sleep(w.activeMs); return '17592186044416000016'; },
     async (client, hash, route) => { w.paid.push({ at: c.at(), msat: route.total_amt_msat }); await c.sleep(w.payMs); if (w.pay === 'HARD_TIMEOUT') return { status: 'HARD_TIMEOUT' }; if (w.pay === 'SUCCEEDED') return { status: 'SUCCEEDED', preimage: Buffer.alloc(32, 9) }; return { status: 'FAILED', failure: { code: w.pay } }; },
     {}, (cp, why) => w.funding.push(['given up', why]), () => w.funding.push(['paid']), () => {}];
-  const body = 'let offlineHtlcsFailed = 0, offlineHtlcsSettled = 0, offlineHtlcsHeld = 0, trampolineForwardsAttempted = 0, trampolineForwardsFailed = 0, trampolineForwardsSucceeded = 0, currentBlockHeight = ' + TIP + ', _peersCache = { ts: 1, set: new Set() };\n'
+  const body = 'const DIRECT_DELIVERY = ' + DIRECT_ON + ';\n' + 'let offlineHtlcsFailed = 0, offlineHtlcsSettled = 0, offlineHtlcsHeld = 0, trampolineForwardsAttempted = 0, trampolineForwardsFailed = 0, trampolineForwardsSucceeded = 0, currentBlockHeight = ' + TIP + ', _peersCache = { ts: 1, set: new Set() };\n'
     + 'const JIT_INFLIGHT_HEADROOM_BLOCKS = 3;\n' + CONSTS + '\n' + RULE + '\n' + WRA + '\n' + LOOK + '\n' + CAP + '\n' + HOLD + '\n' + TIMER + '\n' + CANCEL + '\n' + SIB + '\n' + PARK + '\n' + OPEN + '\n' + DELIVER + '\n' + REPLAY + '\n' + FLUSH + '\n'
     + 'async function theSecondParking(req, promise, outgoingScidHex, paymentHashHex) {\n  const FAIL_TEMP = { incoming_circuit_key: req.incoming_circuit_key, action: \'FAIL\', failure_code: 15 };\n' + GATE + '\n}\n'
     + '; return { theSecondParking, processPendingHtlcsForPubkey, openChannelAndForward, trampolineForwardHeld, scheduleHtlcWatchdog, holdEntryAppend, clientHoldCapMs, flushVariable, JIT_NO_HOLD_OPEN_MS, JIT_HOLD_OVER_LOOK_MS };';

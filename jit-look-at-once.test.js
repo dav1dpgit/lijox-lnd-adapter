@@ -20,6 +20,9 @@ const RULE = lift(/\/\/ ── the arrived-amount rule \(0\.130\.1\)[\s\S]*?\/\/
 const WRA = lift(/function walletRecentlyActive\(pubkeyHex, withinMs\) \{[\s\S]*?\n\}\n/, 'walletRecentlyActive');
 const LOOK = lift(/function jitLookAtOnceWindowMs\(\) \{[\s\S]*?\/\/ ── end of the look at once/, 'the look-at-once block');
 const REPLAY = lift(/async function processPendingHtlcsForPubkey\(pubkeyHex, opts\) \{[\s\S]*?\n\}\n/, 'processPendingHtlcsForPubkey');
+// 0.163.6: the direct delivery is off unless the provider turns it on; what is tested here is what it does when on
+const DIRECT_DEF = lift(/\/\/ ── direct delivery \(0\.163\.6\)[\s\S]*?\/\/ ── end of direct delivery/, 'the direct delivery block');   // a file older than 0.163.6 has no such setting: its replay always makes the direct delivery
+const DIRECT_ON = DIRECT_DEF ? new Function('process', 'setTimeout', 'console', DIRECT_DEF + '\n; return DIRECT_DELIVERY;')({ env: { LSPS2_DIRECT_DELIVERY: 'true' } }, () => ({ unref() {} }), console) : true;
 const HOLD = lift(/function holdEntryAppend\(paymentHashHex, record\) \{[\s\S]*?\n\}\n/, 'holdEntryAppend');
 const OPEN = lift(/async function openChannelAndForward\(req, promise, scidHex, paymentHashHex\) \{[\s\S]*?\n\}\n/, 'openChannelAndForward');
 const SIB = lift(/function jitFailSiblings\(promise, req, why\) \{[\s\S]*?\n\}\n/, 'jitFailSiblings');
@@ -96,7 +99,7 @@ function replayWorld(o) {
   w.openGate = null;   // a promise the stand-in opening waits on, when set
   w.replay = new Function('console', 'SM', 'CONFIG', 'ACTIVE_WINDOW_MS', 'walletLastActiveMs', 'isPeerConnected', 'isWalletOnline', 'pendingHtlcsForOfflineWallets', 'invoiceSecretsByHash', 'jitInflight',
     'trampolineForwardHeld', 'cancelHtlcWatchdog', 'lndGet', 'htlcInterceptor', 'pendingJitBuys', 'resolvedHtlcHashes', 'inFlightOpens', 'channelOpenFeeMsat', 'openChannelAndForward',
-    'let offlineHtlcsFailed = 0, offlineHtlcsSettled = 0;\n' + RULE + '\n' + WRA + '\n' + LOOK.replace(/function jitLookAtOnce\(pubkeyHex, paymentHashHex\) \{[\s\S]*$/, '') + '\n' + REPLAY + '\n; return processPendingHtlcsForPubkey;')(
+    'const DIRECT_DELIVERY = ' + DIRECT_ON + ';\nlet offlineHtlcsFailed = 0, offlineHtlcsSettled = 0;\n' + RULE + '\n' + WRA + '\n' + LOOK.replace(/function jitLookAtOnce\(pubkeyHex, paymentHashHex\) \{[\s\S]*$/, '') + '\n' + REPLAY + '\n; return processPendingHtlcsForPubkey;')(
     w.console, w.SM, { lsps2: { reconnect_poll_secs: 5, variable_ceiling_msat: sat(5000000) } }, 75000, w.last, async () => w.peer, () => true, w.pending, new Map(), new Map(),
     async () => false, (h) => w.cancelled.push(h), async () => ({ channels: [{ chan_id: String(BigInt('0xbb01')), active: true, alias_scids: [] }] }), w.htlcInterceptor, w.pendingJitBuys, w.resolved, w.inFlightOpens, () => 2000000n,
     async (req, promise, ref, hash) => { w.opened.push(hash); if (w.openGate) await w.openGate; return { incoming_circuit_key: req.incoming_circuit_key, action: 'SETTLE', preimage: Buffer.alloc(32, 7) }; });
